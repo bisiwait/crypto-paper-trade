@@ -1,0 +1,1361 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isSupabaseConfigured, supabase } from "../src/lib/supabase";
+import { useCurrency } from "./currency-context";
+import { clientMarketExchangeId } from "./lib/market-chart-cache";
+import { formatSpotUnitPrice } from "./lib/format-spot-price";
+import { fetchMarketTickerFromApi } from "./lib/market-api-client";
+import {
+  readAllMarkPricesFromLocalCache,
+  writeMarkPriceToLocalCache,
+} from "./lib/mark-price-local-cache";
+import {
+  DASHBOARD_TIME_ZONE_SHORT_LABEL,
+  formatBangkokDateTime,
+  formatBangkokTimeOnly,
+  formatRelativeAgoBangkok,
+} from "./lib/dashboard-datetime";
+import { paperTakerLegFeeUsd } from "../src/exchanges/paper-fee-rates";
+import { MarketPricesProvider } from "./market-prices-context";
+import {
+  TRADING_PAIRS,
+  TRADING_PAIR_KEYS_ORDERED,
+  type TradingPairKey,
+  DEFAULT_TRADING_PAIR_KEY,
+} from "../src/lib/trading-pairs";
+import { INITIAL_BALANCE_USD } from "../src/lib/constants";
+import {
+  type RoundTripSettlementMaps,
+  type TradeSettlementRow,
+  buildRoundTripSettlementMaps,
+  displayNetPnlForClosingRow,
+  feeUsdForExecution,
+  floatingPnlUsdForOpenEntryRow,
+  isClosingTradeSide,
+  isOpenEntryRow,
+  legFeeUsd,
+  toFiniteNumber,
+  tradeQuantity,
+  tradeRowKey,
+} from "@/src/lib/trade-settlement-maps";
+import { DASHBOARD_SUPABASE_POLL_MS, MARKET_TICKER_POLL_MS } from "./lib/dashboard-poll-config";
+/** Supabase ダッシュボード取得のクライアント側待ち上限（ms）。settings は単独、他は Promise.all で同一 signal 共有 */
+const DASHBOARD_SUPABASE_FETCH_TIMEOUT_MS = 60_000;
+/** タイムアウト等の一時失敗後、`fetchDashboardData` を再試行するまでの待ち（ms） */
+const DASHBOARD_RETRY_AFTER_TRANSIENT_MS = 5_000;
+
+function isTransientSupabaseFetchFailure(err: unknown): boolean {
+  if (typeof DOMException !== "undefined" && err instanceof DOMException) {
+    if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  }
+  if (err instanceof Error && err.name === "TimeoutError") return true;
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes("abort") ||
+    raw.includes("aborted") ||
+    raw.includes("signal has been aborted") ||
+    lower.includes("timed out") ||
+    raw === "Failed to fetch" ||
+    raw === "Load failed" ||
+    raw.includes("NetworkError") ||
+    lower.includes("failed to fetch")
+  );
+}
+const DASHBOARD_FEE_EXCHANGE_ID = clientMarketExchangeId();
+const DASHBOARD_MARKET_LABEL = DASHBOARD_FEE_EXCHANGE_ID.toUpperCase();
+
+type TradeRow = TradeSettlementRow;
+
+function roundUsd2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function laterIso(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  const ta = new Date(a).getTime();
+  const tb = new Date(b).getTime();
+  if (!Number.isFinite(ta)) return b;
+  if (!Number.isFinite(tb)) return a;
+  return ta >= tb ? a : b;
+}
+
+/** エントリー行の「エントリー時現金に対する名目割合」（DB position_size_pct） */
+function positionSizePctDisplay(trade: TradeRow): string {
+  const side = String(trade.side).toUpperCase();
+  if (side !== "BUY" && side !== "SHORT") return "—";
+  const v = toFiniteNumber(trade.position_size_pct);
+  if (v === null) return "—";
+  return `${v.toFixed(1)}%`;
+}
+
+type PnlPercentCell = { text: string; tone: "up" | "down" | "flat" | "muted" };
+
+/**
+ * 決済行: 往復 Net ÷（エントリー価格×数量）の実現利損率（%）。
+ * 未決済 BUY/SHORT: 現在 Ticker ベースの含み利損率（「含み」表記）。
+ */
+function pnlPercentCellForTradeRow(
+  trade: TradeRow,
+  maps: RoundTripSettlementMaps,
+  net: number | null,
+  floatPnl: number | null
+): PnlPercentCell {
+  const side = String(trade.side).toUpperCase();
+  if (isClosingTradeSide(trade.side) && net !== null) {
+    const key = tradeRowKey(trade);
+    let pct = maps.pnlPercentByClosingKey.get(key);
+    if (typeof pct !== "number" || !Number.isFinite(pct)) {
+      const entryPx = maps.entryPriceByClosingKey.get(key);
+      const denom =
+        typeof entryPx === "number" && Number.isFinite(entryPx) && entryPx > 0
+          ? entryPx * tradeQuantity(trade)
+          : 0;
+      pct = denom > 0 ? Math.round((net / denom) * 10_000) / 100 : NaN;
+    }
+    if (!Number.isFinite(pct)) {
+      return { text: "—", tone: "muted" };
+    }
+    const text = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+    const tone = pct > 0 ? "up" : pct < 0 ? "down" : "flat";
+    return { text, tone };
+  }
+  if ((side === "BUY" || side === "SHORT") && floatPnl !== null) {
+    const denom = trade.price * tradeQuantity(trade);
+    if (denom > 0) {
+      const raw = (floatPnl / denom) * 100;
+      const pct = Math.round(raw * 100) / 100;
+      const text = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}% 含み`;
+      const tone = pct > 0 ? "up" : pct < 0 ? "down" : "flat";
+      return { text, tone };
+    }
+  }
+  return { text: "—", tone: "muted" };
+}
+
+type BalanceRow = {
+  id?: number;
+  balance: number;
+  executedat: string;
+};
+
+function normalizeLatestBalance(row: unknown): BalanceRow | null {
+  if (!row || typeof row !== "object") return null;
+  const o = row as Record<string, unknown>;
+  const executedat =
+    typeof o.executedat === "string"
+      ? o.executedat
+      : typeof o.executed_at === "string"
+        ? o.executed_at
+        : null;
+  if (!executedat) return null;
+  const raw = o.balance;
+  const balance =
+    typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
+  if (!Number.isFinite(balance)) return null;
+  return { balance, executedat };
+}
+
+function normalizeBalanceHistory(rows: unknown): BalanceRow[] {
+  if (!Array.isArray(rows)) return [];
+  const out: BalanceRow[] = [];
+  for (const row of rows) {
+    const base = normalizeLatestBalance(row);
+    if (!base) continue;
+    if (!row || typeof row !== "object") continue;
+    const o = row as Record<string, unknown>;
+    const idNum = typeof o.id === "number" ? o.id : Number(o.id);
+    if (Number.isFinite(idNum))
+      out.push({ id: idNum, balance: base.balance, executedat: base.executedat });
+    else out.push({ balance: base.balance, executedat: base.executedat });
+  }
+  return out;
+}
+
+function ChartDisabledSpeedMode() {
+  return (
+    <section className="rounded-2xl border border-amber-400/35 bg-amber-950/30 p-6 text-center shadow-lg backdrop-blur-xl">
+      <p className="text-lg font-semibold tracking-tight text-amber-100">Chart Disabled (Speed Mode)</p>
+      <p className="mt-2 text-sm text-zinc-400">
+        OHLCV / 資産推移チャートの取得・描画は停止しています。最新価格（Ticker）のみ取得します。
+      </p>
+    </section>
+  );
+}
+
+type PositionSnapshot = {
+  symbol: string;
+  quantity: number;
+  entryPrice: number;
+  markPrice: number | null;
+  marketValue: number;
+  floatingPnl: number;
+  floatingPnlPercent: number;
+};
+
+export default function Home() {
+  const { currency, setCurrency, usdJpyRate, fxFetchedAt, fxLoading, formatMoney, formatUsdOnly } =
+    useCurrency();
+  const [activePair, setActivePair] = useState<TradingPairKey>(DEFAULT_TRADING_PAIR_KEY);
+  const [savingPair, setSavingPair] = useState(false);
+  const [trades, setTrades] = useState<TradeRow[]>([]);
+  const [latestBalance, setLatestBalance] = useState<BalanceRow | null>(null);
+  const [balanceHistory, setBalanceHistory] = useState<BalanceRow[]>([]);
+  const [latestTrade, setLatestTrade] = useState<TradeRow | null>(null);
+  const [tradesLoading, setTradesLoading] = useState(true);
+  /** 初回の Supabase ダッシュボード取得成功後 true（以降は前回データを表示しつつ再取得） */
+  const [dashboardHydrated, setDashboardHydrated] = useState(false);
+  /** タイムアウト等の一時失敗時のみ（全画面エラーにしない） */
+  const [dashboardSoftNotice, setDashboardSoftNotice] = useState<string | null>(null);
+  const dashboardHydratedRef = useRef(false);
+  const dashboardRetryTimerRef = useRef<number | null>(null);
+  /** ccxt の Ticker last（CCXT_EXCHANGE_ID）。Speed Mode ではチャートと独立して取得 */
+  const [markPrices, setMarkPrices] = useState<Partial<Record<string, number>>>({});
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [debugText, setDebugText] = useState<string>("");
+  /** ヘッダー表示ペアの Ticker 取得中（未取得時は「—」、取得済みなら前回価格を維持） */
+  const [activePairTickerInFlight, setActivePairTickerInFlight] = useState(false);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | "unsupported" | "unknown"
+  >("unknown");
+  const lastNotifiedTradeKeyRef = useRef<string>("");
+
+  /** API 失敗時用の localStorage をマージ */
+  useEffect(() => {
+    const seeded = readAllMarkPricesFromLocalCache();
+    if (Object.keys(seeded).length > 0) {
+      setMarkPrices((prev) => ({ ...seeded, ...prev }));
+    }
+  }, [activePair]);
+
+  /** 表示中ペアの Ticker のみ。Supabase ループとは別タイマーで非ブロッキング更新 */
+  useEffect(() => {
+    let cancelled = false;
+    const sym = TRADING_PAIRS[activePair];
+
+    const tick = () => {
+      void (async () => {
+        if (cancelled) return;
+        setActivePairTickerInFlight(true);
+        try {
+          const last = await fetchMarketTickerFromApi(sym);
+          if (cancelled || !Number.isFinite(last) || last <= 0) return;
+          writeMarkPriceToLocalCache(sym, last);
+          setMarkPrices((prev) => ({ ...prev, [sym]: last }));
+          setUpdatedAt(new Date());
+        } catch (e) {
+          console.warn("[dashboard] primary ticker failed", e);
+        } finally {
+          if (!cancelled) setActivePairTickerInFlight(false);
+        }
+      })();
+    };
+
+    tick();
+    const id = window.setInterval(tick, MARKET_TICKER_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      setActivePairTickerInFlight(false);
+    };
+  }, [activePair]);
+
+  useEffect(() => {
+    let mounted = true;
+
+    const clearScheduledDashboardRetry = () => {
+      if (dashboardRetryTimerRef.current !== null) {
+        clearTimeout(dashboardRetryTimerRef.current);
+        dashboardRetryTimerRef.current = null;
+      }
+    };
+
+    const scheduleDashboardRetry = () => {
+      clearScheduledDashboardRetry();
+      dashboardRetryTimerRef.current = window.setTimeout(() => {
+        dashboardRetryTimerRef.current = null;
+        void fetchDashboardData();
+      }, DASHBOARD_RETRY_AFTER_TRANSIENT_MS);
+    };
+
+    const fetchDashboardData = async () => {
+      if (!isSupabaseConfigured || !supabase) {
+        if (mounted) {
+          setError("Supabase が未設定です。.env.local を確認してください。");
+          setTradesLoading(false);
+          setDashboardHydrated(true);
+          dashboardHydratedRef.current = true;
+          setDashboardSoftNotice(null);
+          clearScheduledDashboardRetry();
+        }
+        return;
+      }
+
+      try {
+        const dashboardFetchSignal = () =>
+          AbortSignal.timeout(DASHBOARD_SUPABASE_FETCH_TIMEOUT_MS);
+
+        const { data: settingsData, error: settingsError } = await supabase
+          .from("bot_settings")
+          .select("active_pair, pnl_baseline_at")
+          .eq("id", 1)
+          .abortSignal(dashboardFetchSignal())
+          .maybeSingle();
+
+        if (settingsError) throw new Error(settingsError.message);
+
+        const baselineRaw = (settingsData as { pnl_baseline_at?: unknown } | null)?.pnl_baseline_at;
+        const pnlBaselineIsoFromSettings =
+          typeof baselineRaw === "string" && baselineRaw.trim() !== ""
+            ? baselineRaw.trim()
+            : null;
+        const { data: resetStartData, error: resetStartError } = await supabase
+          .from("balances")
+          .select("executedat")
+          .ilike("reason", "RESET_START%")
+          .order("executedat", { ascending: false })
+          .limit(1)
+          .abortSignal(dashboardFetchSignal())
+          .maybeSingle();
+        if (resetStartError) throw new Error(resetStartError.message);
+        const resetStartIso =
+          typeof (resetStartData as { executedat?: unknown } | null)?.executedat === "string"
+            ? ((resetStartData as { executedat?: string }).executedat ?? null)
+            : null;
+        const pnlBaselineIso = laterIso(pnlBaselineIsoFromSettings, resetStartIso);
+
+        let tradesQuery = supabase
+          .from("trades")
+          .select(
+            "*"
+          )
+          .order("executedat", { ascending: false });
+        if (pnlBaselineIso) {
+          tradesQuery = tradesQuery.gte("executedat", pnlBaselineIso);
+        }
+
+        let latestTradeQuery = supabase
+          .from("trades")
+          .select(
+            "*"
+          )
+          .order("executedat", { ascending: false })
+          .limit(1);
+        if (pnlBaselineIso) {
+          latestTradeQuery = latestTradeQuery.gte("executedat", pnlBaselineIso);
+        }
+
+        let balanceHistoryQuery = supabase
+          .from("balances")
+          .select("id, balance, executedat")
+          .order("executedat", { ascending: true });
+        if (pnlBaselineIso) {
+          balanceHistoryQuery = balanceHistoryQuery.gte("executedat", pnlBaselineIso);
+        }
+
+        const sig = dashboardFetchSignal();
+        const [
+          { data: tradesData, error: tradesError },
+          { data: balanceData, error: balancesError },
+          { data: balanceHistoryData, error: balanceHistoryError },
+          { data: latestTradeData, error: latestTradeError },
+        ] = await Promise.all([
+          tradesQuery.abortSignal(sig),
+          supabase
+            .from("balances")
+            .select("balance, executedat")
+            .order("executedat", { ascending: false })
+            .limit(1)
+            .abortSignal(sig)
+            .maybeSingle(),
+          balanceHistoryQuery.abortSignal(sig),
+          latestTradeQuery.abortSignal(sig).maybeSingle(),
+        ]);
+
+        if (tradesError) throw new Error(tradesError.message);
+        if (balancesError) throw new Error(balancesError.message);
+        if (balanceHistoryError) throw new Error(balanceHistoryError.message);
+        if (latestTradeError) throw new Error(latestTradeError.message);
+
+        const pair = settingsData?.active_pair;
+        if (pair && typeof pair === "string" && pair in TRADING_PAIRS && mounted) {
+          setActivePair(pair as TradingPairKey);
+        }
+
+        if (mounted) {
+          console.log("取得したデータ:", {
+            activePair,
+            activeSymbol: TRADING_PAIRS[activePair],
+            tradesCount: tradesData?.length ?? 0,
+            latestTradeData,
+            /** maybeSingle: baseline 以降の約定が 0 件のとき null */
+            latestTradeNote:
+              latestTradeData == null
+                ? "Supabase trades の最新1件が無し（pnl_baseline_at 適用後に行が0件）。取引所ローソク足 API とは別データ源です。"
+                : "ok",
+            latestBalanceData: balanceData,
+            tradesPreview: (tradesData ?? []).slice(0, 3),
+            tableNameCheck: "from('trades') / from('balances')",
+          });
+          setTrades((tradesData ?? []) as TradeRow[]);
+          setLatestBalance(normalizeLatestBalance(balanceData) ?? null);
+          setBalanceHistory(normalizeBalanceHistory(balanceHistoryData));
+          setLatestTrade((latestTradeData ?? null) as TradeRow | null);
+          setTradesLoading(false);
+          setError(null);
+          clearScheduledDashboardRetry();
+          setDashboardSoftNotice(null);
+          dashboardHydratedRef.current = true;
+          setDashboardHydrated(true);
+          setDebugText(
+            `trades=${tradesData?.length ?? 0}, latestTrade=${latestTradeData ? "ok" : "none"}, symbol=${TRADING_PAIRS[activePair]}`
+          );
+        }
+      } catch (err) {
+        if (!mounted) return;
+        const raw = err instanceof Error ? err.message : String(err);
+        console.error("fetchDashboardData error:", err);
+        if (isTransientSupabaseFetchFailure(err)) {
+          setError(null);
+          setDashboardSoftNotice("接続を再試行しています…");
+          scheduleDashboardRetry();
+          setDebugText(
+            `一時的な接続エラー（${DASHBOARD_RETRY_AFTER_TRANSIENT_MS / 1000}s 後に再フェッチ）: ${raw.slice(0, 120)}`
+          );
+          if (dashboardHydratedRef.current) {
+            setTradesLoading(false);
+          }
+          return;
+        }
+        clearScheduledDashboardRetry();
+        setDashboardSoftNotice(null);
+        setError(`ダッシュボードデータの取得に失敗しました: ${raw}`);
+        setDebugText(raw);
+        setTradesLoading(false);
+      }
+    };
+
+    void fetchDashboardData();
+    const timer = window.setInterval(() => {
+      void fetchDashboardData();
+    }, DASHBOARD_SUPABASE_POLL_MS);
+
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+      clearScheduledDashboardRetry();
+    };
+  }, [activePair]);
+
+  /** 表示ペア以外の銘柄 Ticker。順次 fetch で API を同時多発させない */
+  useEffect(() => {
+    let cancelled = false;
+
+    const pollSecondaryMarkPrices = async () => {
+      const activeSym = TRADING_PAIRS[activePair];
+      const pairKeys = [...TRADING_PAIR_KEYS_ORDERED];
+      let anyOk = false;
+      for (const pairKey of pairKeys) {
+        if (cancelled) return;
+        const symbol = TRADING_PAIRS[pairKey];
+        if (symbol === activeSym) continue;
+        try {
+          const p = await fetchMarketTickerFromApi(symbol);
+          if (cancelled) return;
+          setMarkPrices((prev) => ({ ...prev, [symbol]: p }));
+          anyOk = true;
+        } catch {
+          /* 直前の確定値を維持 */
+        }
+      }
+      if (!cancelled && anyOk) setUpdatedAt(new Date());
+    };
+
+    void pollSecondaryMarkPrices();
+    const id = window.setInterval(() => {
+      void pollSecondaryMarkPrices();
+    }, MARKET_TICKER_POLL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activePair]);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      if (typeof window === "undefined" || !("Notification" in window)) {
+        setNotificationPermission("unsupported");
+        return;
+      }
+      setNotificationPermission(window.Notification.permission as NotificationPermission);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!latestTrade) return;
+    if (notificationPermission !== "granted") return;
+
+    const latestTradeKey = `${latestTrade.id ?? ""}-${latestTrade.executedat}-${latestTrade.side}-${latestTrade.price}`;
+    if (lastNotifiedTradeKeyRef.current === latestTradeKey) return;
+    lastNotifiedTradeKeyRef.current = latestTradeKey;
+
+    const executedAtMs = new Date(latestTrade.executedat).getTime();
+    if (!Number.isFinite(executedAtMs) || Date.now() - executedAtMs > 15_000) return;
+    const sideU = String(latestTrade.side).toUpperCase();
+    if (sideU !== "SELL" && sideU !== "COVER") return;
+    const maps = buildRoundTripSettlementMaps(trades, DASHBOARD_FEE_EXCHANGE_ID);
+    const net = displayNetPnlForClosingRow(latestTrade, maps);
+    if (net === null || net <= 0) return;
+
+    window.Notification?.requestPermission().then((permission) => {
+      if (permission === "granted") {
+        new window.Notification("利益確定しました", {
+          body: `${latestTrade.symbol} ${latestTrade.side} / Net PnL ${net.toFixed(2)} USD`,
+        });
+      }
+    });
+  }, [latestTrade, notificationPermission, trades]);
+
+  const updateActivePair = async (pair: TradingPairKey) => {
+    setActivePair(pair);
+    if (!isSupabaseConfigured || !supabase) {
+      return;
+    }
+    setSavingPair(true);
+    const { error: upsertError } = await supabase
+      .from("bot_settings")
+      .upsert({ id: 1, active_pair: pair }, { onConflict: "id" });
+    if (upsertError) {
+      setError(`通貨ペア更新に失敗しました: ${upsertError.message}`);
+    }
+    setSavingPair(false);
+  };
+
+  const activePairSymbol = TRADING_PAIRS[activePair];
+
+  const closingSettlement = useMemo(
+    () => buildRoundTripSettlementMaps(trades, DASHBOARD_FEE_EXCHANGE_ID),
+    [trades]
+  );
+
+  const metrics = useMemo(() => {
+    const chronological = [...trades].sort(
+      (a, b) =>
+        new Date(a.executedat).getTime() - new Date(b.executedat).getTime()
+    );
+
+    let cashReplayed = INITIAL_BALANCE_USD;
+    let cumulativeNetPnl = 0;
+    let totalFees = 0;
+    const positions = new Map<string, { quantity: number; entryPrice: number | null }>();
+
+    for (const trade of chronological) {
+      const current = positions.get(trade.symbol) ?? { quantity: 0, entryPrice: null };
+      const fee = legFeeUsd(trade, DASHBOARD_FEE_EXCHANGE_ID);
+      const q = tradeQuantity(trade);
+      totalFees += fee;
+      const side = String(trade.side).toUpperCase();
+
+      if (side === "BUY") {
+        cashReplayed -= trade.price * q + fee;
+        if (current.quantity < 0) {
+          current.quantity = 0;
+          current.entryPrice = null;
+        } else {
+          current.quantity = q;
+          current.entryPrice = trade.price;
+        }
+      } else if (side === "SHORT") {
+        cashReplayed += trade.price * q - fee;
+        if (current.quantity > 0) {
+          current.quantity = 0;
+          current.entryPrice = null;
+        } else {
+          current.quantity = -q;
+          current.entryPrice = trade.price;
+        }
+      } else if (side === "SELL") {
+        cashReplayed += trade.price * q - fee;
+        current.quantity = 0;
+        current.entryPrice = null;
+      } else if (side === "COVER") {
+        cashReplayed -= trade.price * q + fee;
+        current.quantity = 0;
+        current.entryPrice = null;
+      }
+      positions.set(trade.symbol, current);
+
+      const net = displayNetPnlForClosingRow(trade, closingSettlement);
+      if (net !== null) {
+        cumulativeNetPnl += net;
+      }
+    }
+
+    cumulativeNetPnl = roundUsd2(cumulativeNetPnl);
+    totalFees = roundUsd2(totalFees);
+
+    const openPositions: PositionSnapshot[] = Array.from(positions.entries())
+      .filter(([, position]) => position.quantity !== 0 && position.entryPrice !== null)
+      .map(([symbol, position]) => {
+        const rawMark = markPrices[symbol];
+        const markPrice =
+          typeof rawMark === "number" && Number.isFinite(rawMark) ? rawMark : null;
+        /** Ticker 優先。未取得時は建値で評価（資産カードが極端に崩れないように） */
+        const safeMarkPrice = markPrice ?? position.entryPrice ?? 0;
+        const quantity = position.quantity;
+        const entryPrice = position.entryPrice as number;
+        const marketValue = quantity * safeMarkPrice;
+        const floatingPnl =
+          quantity > 0
+            ? (safeMarkPrice - entryPrice) * quantity
+            : (entryPrice - safeMarkPrice) * Math.abs(quantity);
+        const floatingPnlPercent =
+          entryPrice > 0
+            ? (quantity > 0
+                ? (safeMarkPrice - entryPrice) / entryPrice
+                : (entryPrice - safeMarkPrice) / entryPrice) * 100
+            : 0;
+
+        return {
+          symbol,
+          quantity,
+          entryPrice,
+          markPrice,
+          marketValue,
+          floatingPnl,
+          floatingPnlPercent,
+        };
+      });
+
+    const holdingsMarketValue = openPositions.reduce(
+      (sum, position) => sum + position.marketValue,
+      0
+    );
+    const floatingPnlTotal = roundUsd2(
+      openPositions.reduce((sum, position) => sum + position.floatingPnl, 0)
+    );
+    const cashFromDb =
+      latestBalance !== null && Number.isFinite(latestBalance.balance)
+        ? latestBalance.balance
+        : null;
+    const cashBasis = cashFromDb !== null ? cashFromDb : cashReplayed;
+    const cash = roundUsd2(cashBasis);
+    const markToMarketTotalAsset = roundUsd2(cashBasis + holdingsMarketValue);
+    const latestTradeForActivePair =
+      latestTrade ?? trades.find((trade) => trade.symbol === activePairSymbol) ?? null;
+    const activePairPosition =
+      openPositions.find((position) => position.symbol === activePairSymbol) ?? null;
+    const closedTrades = trades.filter(
+      (trade) => displayNetPnlForClosingRow(trade, closingSettlement) !== null
+    );
+    const winTrades = closedTrades.filter(
+      (trade) => (displayNetPnlForClosingRow(trade, closingSettlement) ?? 0) > 0
+    );
+    const winRate = closedTrades.length > 0 ? (winTrades.length / closedTrades.length) * 100 : 0;
+
+    return {
+      cash,
+      openPositions,
+      holdingsMarketValue: roundUsd2(holdingsMarketValue),
+      cumulativeNetPnl,
+      totalFees,
+      markToMarketTotalAsset,
+      totalAsset: markToMarketTotalAsset,
+      activePairPosition,
+      latestTradeForActivePair,
+      closedTradesCount: closedTrades.length,
+      winTradesCount: winTrades.length,
+      winRate,
+      floatingPnlTotal,
+    };
+  }, [trades, markPrices, activePairSymbol, latestTrade, latestBalance, closingSettlement]);
+
+  const activePairTrades = useMemo(
+    () =>
+      [...trades]
+        .filter((trade) => trade.symbol.trim() === activePairSymbol)
+        .sort(
+          (a, b) => new Date(b.executedat).getTime() - new Date(a.executedat).getTime()
+        ),
+    [trades, activePairSymbol]
+  );
+
+  const formattedPrice = useMemo(() => {
+    const activePrice = markPrices[activePairSymbol];
+    if (typeof activePrice !== "number" || !Number.isFinite(activePrice)) return null;
+    return formatSpotUnitPrice(activePrice, currency, usdJpyRate);
+  }, [activePairSymbol, markPrices, currency, usdJpyRate]);
+
+  const formattedTotalAsset = useMemo(() => {
+    return formatMoney(metrics.totalAsset);
+  }, [metrics.totalAsset, formatMoney]);
+
+  /** 総資産（USD 建て現金＋建玉評価）− 軍資金。累計損益カードと一致させる */
+  const lifetimeNetPnlUsd = useMemo(
+    () => roundUsd2(metrics.totalAsset - INITIAL_BALANCE_USD),
+    [metrics.totalAsset]
+  );
+
+  /** 初期資金 + 確定(資産整合) + 含み = 総資産（セント単位で検算） */
+  const pnlAccounting = useMemo(() => {
+    const floatingTotal = metrics.floatingPnlTotal;
+    const lifetimeNet = roundUsd2(metrics.totalAsset - INITIAL_BALANCE_USD);
+    const realizedAssetAligned = roundUsd2(lifetimeNet - floatingTotal);
+    const fromCloses = metrics.cumulativeNetPnl;
+    const reconstructed = roundUsd2(
+      INITIAL_BALANCE_USD + realizedAssetAligned + floatingTotal
+    );
+    const residualCents = Math.round((metrics.totalAsset - reconstructed) * 100);
+    const closureVsAlignedCents = Math.round((realizedAssetAligned - fromCloses) * 100);
+    return {
+      floatingTotal,
+      lifetimeNet,
+      realizedAssetAligned,
+      fromCloses,
+      reconstructed,
+      residualCents,
+      closureVsAlignedCents,
+    };
+  }, [metrics]);
+
+  const formattedCumulativeNetPnl = useMemo(() => {
+    return formatUsdOnly(lifetimeNetPnlUsd);
+  }, [lifetimeNetPnlUsd, formatUsdOnly]);
+
+  const formattedTotalFees = useMemo(() => {
+    return formatUsdOnly(metrics.totalFees);
+  }, [metrics.totalFees, formatUsdOnly]);
+
+  /** 全銘柄の建玉評価額（絶対値の合計）÷ 総資産 */
+  const positionMarginUsagePct = useMemo(() => {
+    if (!Number.isFinite(metrics.totalAsset) || metrics.totalAsset <= 0) return null;
+    const notion = metrics.openPositions.reduce(
+      (s, p) => s + Math.abs(p.marketValue),
+      0
+    );
+    if (notion <= 0) return null;
+    return (notion / metrics.totalAsset) * 100;
+  }, [metrics.openPositions, metrics.totalAsset]);
+
+  const netProfitColorClass =
+    lifetimeNetPnlUsd > 0
+      ? "text-green-500"
+      : lifetimeNetPnlUsd < 0
+        ? "text-red-500"
+        : "text-gray-400";
+
+  /** 累計損益率（対軍資金・USD）。表示通貨が JPY でも為替レートは掛けない */
+  const netPnlRate = useMemo(() => {
+    if (!Number.isFinite(lifetimeNetPnlUsd) || INITIAL_BALANCE_USD <= 0) return 0;
+    return (lifetimeNetPnlUsd / INITIAL_BALANCE_USD) * 100;
+  }, [lifetimeNetPnlUsd]);
+  const netPnlRateColorClass =
+    netPnlRate > 0 ? "text-green-500" : netPnlRate < 0 ? "text-red-500" : "text-gray-400";
+  const formattedNetPnlRate = `${netPnlRate > 0 ? "+" : ""}${netPnlRate.toFixed(2)}%`;
+
+  const marketPricesContextValue = useMemo(
+    () => ({ markPrices, activePairSymbol }),
+    [markPrices, activePairSymbol]
+  );
+
+  return (
+    <MarketPricesProvider value={marketPricesContextValue}>
+    <main className="min-h-screen bg-[radial-gradient(circle_at_top,_#1e293b,_#020617_45%)] p-6 text-zinc-100 md:p-10">
+      <div className="mx-auto flex w-full max-w-7xl flex-col gap-6">
+        {dashboardSoftNotice ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-amber-400/40 bg-amber-950/60 px-4 py-2.5 text-sm text-amber-100 shadow-md backdrop-blur-sm"
+          >
+            {dashboardSoftNotice}
+          </div>
+        ) : null}
+        <section className="overflow-hidden rounded-3xl border border-white/10 bg-white/5 p-6 shadow-2xl backdrop-blur-xl md:p-8">
+          <div className="flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm uppercase tracking-[0.2em] text-sky-300/90">
+                Crypto Paper Trade
+              </p>
+              <h1 className="mt-2 text-2xl font-bold md:text-4xl">
+                Trading Performance Dashboard
+              </h1>
+              <p className="relative z-10 mt-3">
+                <a
+                  href="/analytics"
+                  className="inline-flex items-center rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-sm font-medium text-sky-200 underline-offset-4 transition hover:border-sky-400/60 hover:bg-sky-500/20 hover:underline"
+                >
+                  Analytics（全銘柄成績）→
+                </a>
+              </p>
+              <p className="mt-2 max-w-xl text-sm text-zinc-300">
+                ボットは BTC / SOL / ETH / AVAX / PEPE を既定で並行監視（`BOT_WATCH_SYMBOLS` は既定に追加）。チャート・履歴はヘッダーの取引ペアで切り替え。表示ペアは
+                Supabase の active_pair と同期されます（約 10 秒ごと）。
+              </p>
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <label htmlFor="header-pair-select" className="text-xs font-medium text-zinc-400">
+                  表示する取引ペア（チャート・履歴）
+                </label>
+                <select
+                  id="header-pair-select"
+                  className="rounded-lg border border-white/20 bg-black/40 px-3 py-2 text-sm text-zinc-100 outline-none"
+                  value={activePair}
+                  onChange={(event) =>
+                    void updateActivePair(event.target.value as TradingPairKey)
+                  }
+                  disabled={savingPair}
+                >
+                  {TRADING_PAIR_KEYS_ORDERED.map((pairKey) => (
+                    <option key={pairKey} value={pairKey}>
+                      {pairKey} ({TRADING_PAIRS[pairKey]})
+                    </option>
+                  ))}
+                </select>
+                <span className="text-xs text-zinc-500">
+                  {savingPair ? "保存中…" : "保存済み"}
+                </span>
+                <div className="ml-2 flex items-center gap-1 rounded-lg border border-white/10 bg-black/20 p-1">
+                  <span className="px-2 text-[11px] text-zinc-500">表示通貨</span>
+                  {(["USD", "JPY"] as const).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setCurrency(c)}
+                      aria-pressed={currency === c}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                        currency === c
+                          ? "bg-sky-500/30 text-sky-200 ring-1 ring-sky-500/45"
+                          : "text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      {c}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-zinc-500">
+                  USD/JPY: {fxLoading ? "取得中…" : usdJpyRate.toFixed(2)}
+                  {fxFetchedAt
+                    ? ` (${formatBangkokTimeOnly(new Date(fxFetchedAt))} ${DASHBOARD_TIME_ZONE_SHORT_LABEL})`
+                    : ""}
+                </span>
+              </div>
+            </div>
+            <div className="shrink-0 rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-right">
+              <p className="text-xs text-zinc-400">{activePairSymbol} 現在価格</p>
+              <p
+                className={`text-2xl font-semibold text-sky-300 ${
+                  activePairTickerInFlight && formattedPrice === null ? "animate-pulse text-zinc-400" : ""
+                }`}
+              >
+                {formattedPrice ?? (activePairTickerInFlight ? "—" : "取得中…")}
+              </p>
+              <p className="mt-1 text-[11px] text-zinc-500">価格: {DASHBOARD_MARKET_LABEL} mainnet</p>
+              <p className="mt-1 text-xs text-zinc-400" suppressHydrationWarning>
+                更新:{" "}
+                {updatedAt
+                  ? `${formatBangkokDateTime(updatedAt)}（${formatRelativeAgoBangkok(updatedAt)}）`
+                  : "--"}
+                <span className="ml-1 text-[10px] text-zinc-500">{DASHBOARD_TIME_ZONE_SHORT_LABEL}</span>
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section className="grid gap-4 md:grid-cols-3">
+          <article className="rounded-2xl border border-emerald-400/30 bg-emerald-500/10 p-5 shadow-lg shadow-emerald-500/10">
+            <p className="text-sm text-emerald-200">現在の資産合計</p>
+            <p className="mt-2 text-3xl font-bold">{formattedTotalAsset}</p>
+            <p className="mt-2 text-xs text-emerald-100/80">
+              現金 {formatMoney(metrics.cash)} / 保有評価{" "}
+              {formatMoney(metrics.holdingsMarketValue)}
+            </p>
+            <p className="mt-1 text-xs font-medium text-emerald-100/95">
+              検算: {formatUsdOnly(INITIAL_BALANCE_USD)} + 確定{" "}
+              {formatUsdOnly(pnlAccounting.realizedAssetAligned)} + 含み{" "}
+              {formatUsdOnly(pnlAccounting.floatingTotal)} ={" "}
+              {formatUsdOnly(pnlAccounting.reconstructed)}{" "}
+              {pnlAccounting.residualCents === 0 ? (
+                <span className="text-emerald-300/90">（総資産と一致）</span>
+              ) : (
+                <span className="text-amber-200">
+                  （総資産との差: {pnlAccounting.residualCents}¢）
+                </span>
+              )}
+            </p>
+            <p className="mt-1 text-xs text-emerald-100/80">
+              初期資金差分（USD・トレード成績）: {formatUsdOnly(lifetimeNetPnlUsd)}
+            </p>
+            {latestBalance ? (
+              <p className="mt-1 text-[11px] text-emerald-100/70">
+                balances更新: {formatBangkokDateTime(new Date(latestBalance.executedat))}{" "}
+                <span className="text-zinc-500">({DASHBOARD_TIME_ZONE_SHORT_LABEL})</span>
+              </p>
+            ) : null}
+          </article>
+
+          <article className="rounded-2xl border border-indigo-400/30 bg-indigo-500/10 p-5 shadow-lg shadow-indigo-500/10">
+            <p className="text-sm text-indigo-200">累計損益（対軍資金・USD）</p>
+            <p className="mt-2 text-xs text-indigo-100/90">
+              累計手数料（USD・DB 無し行は MEXC 現物 Taker 0.01% で推定）:{" "}
+              <span className="font-semibold text-amber-200">{formattedTotalFees}</span>
+            </p>
+            <p className="mt-3 text-xs uppercase tracking-wide text-indigo-300">
+              総資産 − 初期 {formatUsdOnly(INITIAL_BALANCE_USD)}
+            </p>
+            <p className={`mt-1 text-4xl font-extrabold tracking-tight ${netProfitColorClass}`}>
+              {formattedCumulativeNetPnl}{" "}
+              <span className={`text-lg font-semibold align-middle ${netPnlRateColorClass}`}>
+                ({formattedNetPnlRate})
+              </span>
+            </p>
+            <p className="mt-2 space-y-0.5 text-xs leading-relaxed text-indigo-100/90">
+              <span className="block">
+                確定損益 (Realized · 資産整合):{" "}
+                <span className="font-semibold tabular-nums text-indigo-50">
+                  {formatUsdOnly(pnlAccounting.realizedAssetAligned)}
+                </span>
+              </span>
+              <span className="block">
+                含み損益 (Floating):{" "}
+                <span className="font-semibold tabular-nums text-indigo-50">
+                  {formatUsdOnly(pnlAccounting.floatingTotal)}
+                </span>
+              </span>
+              <span className="block text-[11px] text-indigo-200/85">
+                決済行 net 累計（トレード履歴のみ）: {formatUsdOnly(pnlAccounting.fromCloses)}
+                {pnlAccounting.closureVsAlignedCents === 0
+                  ? " — 資産整合の確定と一致"
+                  : ` — 資産整合との差 ${pnlAccounting.closureVsAlignedCents}¢（現金・手数料の取り扱い差）`}
+              </span>
+            </p>
+            <p className="mt-2 text-xs text-indigo-100/80">
+              累計手数料は別行。メインの大きい数字は「総資産 − 初期」と内訳の和で同値です。
+            </p>
+            <p className="mt-1 text-xs text-indigo-100/80">
+              勝率: {metrics.winRate.toFixed(1)}% ({metrics.winTradesCount}/
+              {metrics.closedTradesCount})
+            </p>
+          </article>
+
+          <article className="rounded-2xl border border-fuchsia-400/30 bg-fuchsia-500/10 p-5 shadow-lg shadow-fuchsia-500/10">
+            <p className="text-sm text-fuchsia-200">ポジション状態（全銘柄）</p>
+            <p className="mt-2 text-3xl font-bold">
+              {metrics.openPositions.length === 0
+                ? "NO POSITION"
+                : `${metrics.openPositions.length} 銘柄 保有中`}
+            </p>
+            <p className="mt-2 text-xs text-fuchsia-100/80">
+              {metrics.openPositions.length > 0 ? (
+                <>
+                  合計評価額（名目）{" "}
+                  {formatMoney(
+                    metrics.openPositions.reduce(
+                      (s, p) => s + Math.abs(p.marketValue),
+                      0
+                    )
+                  )}
+                  {positionMarginUsagePct !== null ? (
+                    <span className="text-fuchsia-200/95">
+                      {" "}
+                      · 資金使用率（対総資産）約 {Math.round(positionMarginUsagePct)}%
+                    </span>
+                  ) : null}
+                  <br />
+                  <span className="text-fuchsia-100/90">
+                    {metrics.openPositions
+                      .map((p) =>
+                        p.quantity > 0
+                          ? `${p.symbol} LONG`
+                          : `${p.symbol} SHORT`
+                      )
+                      .join(" · ")}
+                  </span>
+                </>
+              ) : metrics.latestTradeForActivePair ? (
+                `選択ペアの最新: ${metrics.latestTradeForActivePair.side} @ ${formatMoney(metrics.latestTradeForActivePair.price)}`
+              ) : (
+                "未保有"
+              )}
+            </p>
+            {metrics.openPositions.length > 0 ? (
+              <ul className="mt-2 space-y-1 text-[11px] text-fuchsia-100/85">
+                {metrics.openPositions.map((p) => (
+                  <li key={p.symbol}>
+                    {p.symbol}{" "}
+                    <span
+                      className={
+                        p.floatingPnlPercent >= 0 ? "text-emerald-300" : "text-rose-300"
+                      }
+                    >
+                      Float {p.floatingPnlPercent.toFixed(2)}%
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </article>
+        </section>
+
+        <ChartDisabledSpeedMode />
+
+        <section className="rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur-xl">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-base font-semibold text-zinc-100">ポートフォリオ詳細</h3>
+            <span className="text-xs text-zinc-400">全銘柄の未決済（表示ペア: {activePairSymbol}）</span>
+          </div>
+          {!dashboardHydrated && tradesLoading ? (
+            <div
+              className="space-y-3 py-2"
+              aria-busy="true"
+              aria-label="ポートフォリオ詳細を読み込み中"
+            >
+              <div className="h-4 w-56 animate-pulse rounded bg-zinc-600/35" />
+              <div className="h-32 animate-pulse rounded-xl border border-white/5 bg-zinc-800/35" />
+            </div>
+          ) : metrics.openPositions.length === 0 ? (
+            <p className="text-sm text-zinc-300">未決済ポジションはありません。</p>
+          ) : (
+            <div className="overflow-x-auto rounded-xl border border-white/10 bg-black/20">
+              <table className="w-full min-w-[640px] border-collapse text-left text-sm text-zinc-300">
+                <thead>
+                  <tr className="border-b border-white/10 text-xs uppercase tracking-wide text-zinc-500">
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">
+                      銘柄
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">
+                      方向
+                    </th>
+                    <th
+                      scope="col"
+                      className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums"
+                    >
+                      数量
+                    </th>
+                    <th
+                      scope="col"
+                      className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums"
+                    >
+                      取得単価
+                    </th>
+                    <th
+                      scope="col"
+                      className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums"
+                    >
+                      現在価格
+                    </th>
+                    <th
+                      scope="col"
+                      className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums"
+                    >
+                      評価額
+                    </th>
+                    <th
+                      scope="col"
+                      className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums"
+                    >
+                      Floating PnL
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {metrics.openPositions.map((position) => {
+                    const symKey = position.symbol.trim();
+                    const fromLive = markPrices[symKey];
+                    const markLive =
+                      typeof fromLive === "number" &&
+                      Number.isFinite(fromLive) &&
+                      fromLive > 0
+                        ? fromLive
+                        : position.markPrice !== null &&
+                            Number.isFinite(position.markPrice) &&
+                            position.markPrice > 0
+                          ? position.markPrice
+                          : null;
+                    const qtyStr =
+                      Math.abs(position.quantity) >= 1e6
+                        ? Math.abs(position.quantity).toLocaleString(undefined, {
+                            maximumFractionDigits: 0,
+                          })
+                        : Math.abs(position.quantity).toFixed(6);
+                    const entry = position.entryPrice;
+                    const q = position.quantity;
+                    const absQ = Math.abs(q);
+                    const floatUsd =
+                      markLive !== null
+                        ? q > 0
+                          ? (markLive - entry) * absQ
+                          : (entry - markLive) * absQ
+                        : null;
+                    const floatPct =
+                      markLive !== null && entry > 0
+                        ? q > 0
+                          ? ((markLive - entry) / entry) * 100
+                          : ((entry - markLive) / entry) * 100
+                        : null;
+                    const pnlClass =
+                      floatPct !== null && floatPct >= 0
+                        ? "text-emerald-300"
+                        : floatPct !== null
+                          ? "text-rose-300"
+                          : "text-zinc-500";
+                    const sideClass =
+                      position.quantity > 0 ? "text-emerald-300" : "text-rose-300";
+                    const mtmUsd =
+                      markLive !== null ? markLive * q : position.marketValue;
+                    return (
+                      <tr
+                        key={position.symbol}
+                        className="border-b border-white/5 last:border-b-0 hover:bg-white/[0.03]"
+                      >
+                        <td className="px-3 py-2.5 font-semibold text-zinc-100">
+                          {position.symbol}
+                        </td>
+                        <td className={`px-3 py-2.5 font-medium ${sideClass}`}>
+                          {position.quantity > 0 ? "LONG" : "SHORT"}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums text-zinc-200">
+                          {qtyStr}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums">
+                          {formatSpotUnitPrice(entry, currency, usdJpyRate)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums">
+                          {markLive === null
+                            ? "—"
+                            : formatSpotUnitPrice(markLive, currency, usdJpyRate)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right tabular-nums">
+                          {markLive === null
+                            ? "—"
+                            : formatMoney(mtmUsd)}
+                        </td>
+                        <td className={`px-3 py-2.5 text-right tabular-nums ${pnlClass}`}>
+                          {floatUsd === null || floatPct === null ? (
+                            "—"
+                          ) : (
+                            <>
+                              <span className="block">{formatMoney(floatUsd)}</span>
+                              <span className="text-[11px] opacity-90">
+                                ({floatPct.toFixed(3)}%)
+                              </span>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-white/10 bg-white/5 p-3 text-xs text-zinc-200">
+          通知設定:{" "}
+          {notificationPermission === "unknown"
+            ? "確認中…"
+            : notificationPermission === "granted"
+              ? "有効"
+              : notificationPermission === "denied"
+                ? "ブラウザでブロック中"
+                : notificationPermission === "unsupported"
+                  ? "このブラウザは非対応"
+                  : "未許可"}
+          {notificationPermission === "default" ? (
+            <button
+              type="button"
+              className="ml-3 rounded border border-white/20 px-2 py-1"
+              onClick={async () => {
+                const permission = await window.Notification.requestPermission();
+                setNotificationPermission(permission);
+              }}
+            >
+              通知を許可
+            </button>
+          ) : null}
+        </section>
+
+        <section className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-xl backdrop-blur-xl md:p-6">
+          <div className="mb-4 flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <h2 className="text-xl font-semibold">取引履歴（{activePairSymbol}）</h2>
+              <p className="mt-1 max-w-2xl text-xs text-zinc-500">
+                表示は選択中のペアのみ。ポジションサイズはエントリー（BUY/SHORT）時に記録した「エントリー直前の現金に対する名目
+                %」。手数料額は各行の支出（fee 無しは Taker 推定）。純損益は決済行で確定値、OPEN 行は含み。金額は USD/JPY
+                切替に連動。
+              </p>
+            </div>
+            <p className="text-sm text-zinc-300 sm:shrink-0">
+              {!dashboardHydrated && tradesLoading
+                ? "読み込み中…"
+                : `${activePairTrades.length} 件`}
+            </p>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-white/10">
+            <table className="min-w-full divide-y divide-white/10 text-sm">
+              <thead className="bg-white/10 text-zinc-200">
+                <tr>
+                  <th className="px-4 py-3 text-left font-medium">日時</th>
+                  <th className="px-4 py-3 text-left font-medium">Side</th>
+                  <th className="px-4 py-3 text-left font-medium">Symbol</th>
+                  <th className="px-4 py-3 text-right font-medium">Price</th>
+                  <th className="px-4 py-3 text-right font-medium">Average</th>
+                  <th className="px-4 py-3 text-right font-medium">Trigger</th>
+                  <th
+                    className="px-4 py-3 text-right font-medium"
+                    title="BUY/SHORT のみ。エントリー直前の現金残高に対する名目元本の割合（ボット BOT_RISK_PER_TRADE に基づく）"
+                  >
+                    ポジションサイズ (%)
+                  </th>
+                  <th
+                    className="px-4 py-3 text-right font-medium"
+                    title="当該約定で発生した手数料（支出としてマイナス表示）。fee 列が無い行は Taker で推定"
+                  >
+                    手数料額
+                  </th>
+                  <th
+                    className="px-4 py-3 text-right font-medium"
+                    title="決済済み: 往復手数料控除後の確定純損益。保有中（OPEN）のエントリー行: 現在価格ベースの含み損益"
+                  >
+                    純損益 (Net PnL)
+                  </th>
+                  <th
+                    className="px-4 py-3 text-right font-medium"
+                    title="決済行: 往復 Net ÷ エントリー名目元本。未決済: 建値比の含み損益率"
+                  >
+                    損益%
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5 bg-black/10">
+                {!dashboardHydrated && tradesLoading ? (
+                  Array.from({ length: 8 }, (_, r) => (
+                    <tr key={r} className="animate-pulse">
+                      <td colSpan={10} className="px-4 py-3">
+                        <div className="h-3.5 rounded bg-zinc-700/35" />
+                      </td>
+                    </tr>
+                  ))
+                ) : activePairTrades.length === 0 ? (
+                  <tr>
+                    <td colSpan={10} className="px-4 py-10 text-center text-zinc-300">
+                      {activePairSymbol} の取引データはまだありません。
+                    </td>
+                  </tr>
+                ) : (
+                  activePairTrades.map((trade) => {
+                    const net = displayNetPnlForClosingRow(trade, closingSettlement);
+                    const floatPnl = floatingPnlUsdForOpenEntryRow(
+                      trade,
+                      closingSettlement,
+                      markPrices
+                    );
+                    const feeExpenseUsd = -feeUsdForExecution(trade, DASHBOARD_FEE_EXCHANGE_ID);
+                    const pnlPct = pnlPercentCellForTradeRow(trade, closingSettlement, net, floatPnl);
+                    const pnlPctClass =
+                      pnlPct.tone === "up"
+                        ? "text-emerald-400"
+                        : pnlPct.tone === "down"
+                          ? "text-rose-400"
+                          : pnlPct.tone === "flat"
+                            ? "text-zinc-400"
+                            : "text-zinc-500";
+                    const netPositiveClass = "text-sky-400";
+                    const netNegativeClass = "text-rose-500";
+                    const isOpenEntry = isOpenEntryRow(trade, closingSettlement);
+                    const sideClass =
+                      trade.side === "BUY" || trade.side === "COVER"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-rose-500/20 text-rose-300";
+                    return (
+                      <tr key={`${trade.id ?? ""}-${trade.executedat}-${trade.side}-${trade.price}`}>
+                      <td className="whitespace-nowrap px-4 py-3 text-zinc-200">
+                        {formatBangkokDateTime(new Date(trade.executedat))}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`rounded-full px-2 py-1 text-xs font-semibold ${sideClass}`}
+                        >
+                          {trade.side}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-zinc-300">{trade.symbol}</td>
+                      <td className="px-4 py-3 text-right">
+                        {formatMoney(trade.price)}
+                      </td>
+                      <td className="px-4 py-3 text-right text-zinc-300">
+                        {formatMoney(trade.averageprice ?? trade.price)}
+                      </td>
+                      <td className="px-4 py-3 text-right text-zinc-300">
+                        {formatMoney(trade.triggerprice ?? trade.price)}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-zinc-300">
+                        {positionSizePctDisplay(trade)}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-amber-200/90">
+                        {formatMoney(feeExpenseUsd)}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right tabular-nums ${
+                          net !== null || (floatPnl !== null && isOpenEntry)
+                            ? "font-semibold"
+                            : "font-normal"
+                        } ${
+                          net !== null
+                            ? net > 0
+                              ? netPositiveClass
+                              : net < 0
+                                ? netNegativeClass
+                                : "text-zinc-400"
+                            : floatPnl !== null && isOpenEntry
+                              ? floatPnl > 0
+                                ? netPositiveClass
+                                : floatPnl < 0
+                                  ? netNegativeClass
+                                  : "text-zinc-400"
+                              : "text-zinc-500"
+                        }`}
+                      >
+                        {net !== null ? (
+                          formatMoney(net)
+                        ) : floatPnl !== null && isOpenEntry ? (
+                          <span className="inline-flex flex-col items-end gap-0.5 sm:inline-flex sm:flex-row sm:items-baseline sm:gap-1">
+                            <span>{formatMoney(floatPnl)}</span>
+                            <span className="text-[10px] font-normal uppercase tracking-wide text-zinc-500">
+                              含み · OPEN
+                            </span>
+                          </span>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className={`px-4 py-3 text-right text-xs tabular-nums font-medium ${pnlPctClass}`}>
+                        {pnlPct.text}
+                      </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {error ? (
+          <section className="rounded-2xl border border-rose-400/40 bg-rose-500/10 p-4 text-sm text-rose-100">
+            {error}
+          </section>
+        ) : null}
+        <section className="rounded-2xl border border-amber-400/40 bg-amber-500/10 p-3 text-xs text-amber-100">
+          DEBUG: {debugText || "データ取得待機中"}
+        </section>
+      </div>
+    </main>
+    </MarketPricesProvider>
+  );
+}
