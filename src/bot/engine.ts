@@ -22,6 +22,7 @@ import {
   BOT_MAX_RISK_PER_TRADE_CAP,
   INITIAL_BALANCE_USD,
 } from "../lib/constants";
+import { formatSpotUsd } from "../lib/format-spot-usd";
 import { parseWatchSymbolsFromEnv, TRADING_PAIRS } from "../lib/trading-pairs";
 import { adxAtEnd, rsiAtEnd, trendEntryStrengthScore } from "./trend-indicators";
 /**
@@ -542,7 +543,7 @@ async function insertTrade(params: {
 
   if (BOT_VERBOSE_LOGS) {
     console.log(
-      `[SUPABASE INSERT OK] side=${params.side} symbol=${params.symbol} price=${params.price.toFixed(2)}`
+      `[SUPABASE INSERT OK] side=${params.side} symbol=${params.symbol} price=${formatSpotUsd(params.price)}`
     );
   }
   return true;
@@ -774,7 +775,7 @@ function buildWaitingStatusLine(params: {
 
   if (!ohlcvBarsOk) {
     const err = ohlcvLastFetchError ? ` fetchError=${ohlcvLastFetchError}` : "";
-    return `[WAITING] OHLCV 未準備（closes=${closesLen}, 要≥${MIN_CLOSED_BARS}）${err} · ${symbol} 価格≈$${lastPrice.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`;
+    return `[WAITING] OHLCV 未準備（closes=${closesLen}, 要≥${MIN_CLOSED_BARS}）${err} · ${symbol} 価格≈${formatSpotUsd(lastPrice)} 残高=$${cashBalance.toFixed(2)}`;
   }
 
   if (positionType === null && entryCooldownActive && lastClosedAtMs !== null) {
@@ -788,7 +789,7 @@ function buildWaitingStatusLine(params: {
         : remMin > 0
           ? `${remMin}m ${remSec}s`
           : `${remSec}s`;
-    return `[WAITING] 決済後クールダウン 残り ${remLabel}（最低 2h） · ${symbol} $${lastPrice.toFixed(2)}`;
+    return `[WAITING] 決済後クールダウン 残り ${remLabel}（最低 2h） · ${symbol} ${formatSpotUsd(lastPrice)}`;
   }
 
   if (positionType === null) {
@@ -819,7 +820,7 @@ function buildWaitingStatusLine(params: {
   ) {
     const gapTp = Math.max(0, openTpPrice - lastPrice);
     const gapSl = Math.max(0, lastPrice - openSlPrice);
-    return `[WAITING] ロング保有 建値=$${entryPrice.toFixed(2)} 現在=$${lastPrice.toFixed(2)} 利確=$${openTpPrice.toFixed(2)}（あと$${gapTp.toFixed(2)}） 損切=$${openSlPrice.toFixed(2)}（あと$${gapSl.toFixed(2)}） 残高=$${cashBalance.toFixed(2)}`;
+    return `[WAITING] ロング保有 建値=${formatSpotUsd(entryPrice)} 現在=${formatSpotUsd(lastPrice)} 利確=${formatSpotUsd(openTpPrice)}（あと${formatSpotUsd(gapTp)}） 損切=${formatSpotUsd(openSlPrice)}（あと${formatSpotUsd(gapSl)}） 残高=$${cashBalance.toFixed(2)}`;
   }
 
   if (
@@ -830,10 +831,10 @@ function buildWaitingStatusLine(params: {
   ) {
     const gapTp = Math.max(0, lastPrice - openTpPrice);
     const gapSl = Math.max(0, openSlPrice - lastPrice);
-    return `[WAITING] ショート保有 建値=$${entryPrice.toFixed(2)} 現在=$${lastPrice.toFixed(2)} 利確=$${openTpPrice.toFixed(2)}（あと$${gapTp.toFixed(2)}） 損切=$${openSlPrice.toFixed(2)}（あと$${gapSl.toFixed(2)}） 残高=$${cashBalance.toFixed(2)}`;
+    return `[WAITING] ショート保有 建値=${formatSpotUsd(entryPrice)} 現在=${formatSpotUsd(lastPrice)} 利確=${formatSpotUsd(openTpPrice)}（あと${formatSpotUsd(gapTp)}） 損切=${formatSpotUsd(openSlPrice)}（あと${formatSpotUsd(gapSl)}） 残高=$${cashBalance.toFixed(2)}`;
   }
 
-  return `[WAITING] ${symbol} 価格=$${lastPrice.toFixed(2)} 残高=$${cashBalance.toFixed(2)} ポジ=${positionType ?? "なし"}`;
+  return `[WAITING] ${symbol} 価格=${formatSpotUsd(lastPrice)} 残高=$${cashBalance.toFixed(2)} ポジ=${positionType ?? "なし"}`;
 }
 
 type SymbolLeg = {
@@ -1248,14 +1249,14 @@ export function startBot() {
               st.openSlPrice = bracket.sl;
               st.openTpPrice = bracket.tp;
               console.log(
-                `[BOT] ${sym} 復元ロング SL=$${st.openSlPrice.toFixed(2)} TP=$${st.openTpPrice.toFixed(2)}`
+                `[BOT] ${sym} 復元ロング SL=${formatSpotUsd(st.openSlPrice)} TP=${formatSpotUsd(st.openTpPrice)}`
               );
             } else {
               const fb = fallbackBracketForRestore("LONG", st.entryPrice);
               st.openSlPrice = fb.sl;
               st.openTpPrice = fb.tp;
               console.warn(
-                `[BOT] ${sym} 復元ロング: 仮ブラケット SL=$${st.openSlPrice.toFixed(2)} TP=$${st.openTpPrice.toFixed(2)}`
+                `[BOT] ${sym} 復元ロング: 仮ブラケット SL=${formatSpotUsd(st.openSlPrice)} TP=${formatSpotUsd(st.openTpPrice)}`
               );
             }
           } else {
@@ -1266,14 +1267,14 @@ export function startBot() {
               st.openSlPrice = bracket.sl;
               st.openTpPrice = bracket.tp;
               console.log(
-                `[BOT] ${sym} 復元ショート SL=$${st.openSlPrice.toFixed(2)} TP=$${st.openTpPrice.toFixed(2)}`
+                `[BOT] ${sym} 復元ショート SL=${formatSpotUsd(st.openSlPrice)} TP=${formatSpotUsd(st.openTpPrice)}`
               );
             } else {
               const fb = fallbackBracketForRestore("SHORT", st.entryPrice);
               st.openSlPrice = fb.sl;
               st.openTpPrice = fb.tp;
               console.warn(
-                `[BOT] ${sym} 復元ショート: 仮ブラケット SL=$${st.openSlPrice.toFixed(2)} TP=$${st.openTpPrice.toFixed(2)}`
+                `[BOT] ${sym} 復元ショート: 仮ブラケット SL=${formatSpotUsd(st.openSlPrice)} TP=${formatSpotUsd(st.openTpPrice)}`
               );
             }
           }
@@ -1291,7 +1292,7 @@ export function startBot() {
             const newSl = Math.max(st.openSlPrice, st.entryPrice);
             if (Math.abs(newSl - st.openSlPrice) > st.entryPrice * 1e-9) {
               console.log(
-                `[BOT BE] ${sym} LONG 建値ロック 含み+${(uL * 100).toFixed(2)}% SL→$${newSl.toFixed(6)}`
+                `[BOT BE] ${sym} LONG 建値ロック 含み+${(uL * 100).toFixed(2)}% SL→${formatSpotUsd(newSl)}`
               );
             }
             st.openSlPrice = newSl;
@@ -1310,7 +1311,7 @@ export function startBot() {
             const newSl = Math.min(st.openSlPrice, st.entryPrice);
             if (Math.abs(newSl - st.openSlPrice) > st.entryPrice * 1e-9) {
               console.log(
-                `[BOT BE] ${sym} SHORT 建値ロック 含み+${(uS * 100).toFixed(2)}% SL→$${newSl.toFixed(6)}`
+                `[BOT BE] ${sym} SHORT 建値ロック 含み+${(uS * 100).toFixed(2)}% SL→${formatSpotUsd(newSl)}`
               );
             }
             st.openSlPrice = newSl;
@@ -1368,7 +1369,7 @@ export function startBot() {
             });
             const exitLabel = isTakeProfit ? "利確" : maxUsdStop ? "最大USD損失成行" : "損切";
             console.log(
-              `[${timestamp}] [決済・ロング] ${sym} ${exitLabel} トリガー=$${triggerPrice.toFixed(2)} 約定=$${lastPrice.toFixed(2)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
+              `[${timestamp}] [決済・ロング] ${sym} ${exitLabel} トリガー=${formatSpotUsd(triggerPrice)} 約定=${formatSpotUsd(lastPrice)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
             );
             if (maxUsdStop) {
               console.warn(
@@ -1436,7 +1437,7 @@ export function startBot() {
             });
             const exitLabel = isTakeProfit ? "利確" : maxUsdStop ? "最大USD損失成行" : "損切";
             console.log(
-              `[${timestamp}] [決済・ショート] ${sym} ${exitLabel} トリガー=$${triggerPrice.toFixed(2)} 約定=$${lastPrice.toFixed(2)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
+              `[${timestamp}] [決済・ショート] ${sym} ${exitLabel} トリガー=${formatSpotUsd(triggerPrice)} 約定=${formatSpotUsd(lastPrice)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
             );
             if (maxUsdStop) {
               console.warn(
@@ -1536,8 +1537,8 @@ export function startBot() {
         const entryBlockedCircuitBreaker = haltNewEntries && st.positionType === null;
         const entryBlockedByTradableList =
           st.positionType === null && !BOT_TRADABLE_SYMBOLS.has(sym);
-        let entryBlockedMaxSymbols = false;
-        let entryBlockedPortfolio = false;
+        const entryBlockedMaxSymbols = false;
+        const entryBlockedPortfolio = false;
         let candidate: PlannedEntry | null = null;
 
         if (
@@ -1613,8 +1614,8 @@ export function startBot() {
             entryBlockedBtcRegime = true;
           }
 
-          let longOk = longReadyBase && !longBtcBlocked && !sig.trendBlocksLong;
-          let shortOk = shortReadyBase && !sig.trendBlocksShort;
+          const longOk = longReadyBase && !longBtcBlocked && !sig.trendBlocksLong;
+          const shortOk = shortReadyBase && !sig.trendBlocksShort;
 
           const closedC =
             sig.closedClose !== null &&
@@ -1830,7 +1831,7 @@ export function startBot() {
             `[STRATEGY] ${c.sym} RR 1:${RR_REWARD_MULT} LONG スイング安 (+${bracketExec.takeProfitPct.toFixed(2)}% / -${bracketExec.stopLossPct.toFixed(2)}%) 勢いスコア=${c.score.toFixed(1)}`
           );
           console.log(
-            `[${timestamp}] [新規・ロング] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=$${c.lastPrice.toFixed(2)} SL=$${st.openSlPrice!.toFixed(2)} TP=$${st.openTpPrice!.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
+            `[${timestamp}] [新規・ロング] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=${formatSpotUsd(c.lastPrice)} SL=${formatSpotUsd(st.openSlPrice!)} TP=${formatSpotUsd(st.openTpPrice!)} 残高=$${cashBalance.toFixed(2)}`
           );
           executedSyms.add(c.sym);
         } else {
@@ -1867,7 +1868,7 @@ export function startBot() {
             `[STRATEGY] ${c.sym} RR 1:${RR_REWARD_MULT} SHORT スイング高 (+${bracketExec.takeProfitPct.toFixed(2)}% / SL+${bracketExec.stopLossPct.toFixed(2)}%) 勢いスコア=${c.score.toFixed(1)}`
           );
           console.log(
-            `[${timestamp}] [新規・ショート] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=$${c.lastPrice.toFixed(2)} SL=$${st.openSlPrice!.toFixed(2)} TP=$${st.openTpPrice!.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
+            `[${timestamp}] [新規・ショート] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=${formatSpotUsd(c.lastPrice)} SL=${formatSpotUsd(st.openSlPrice!)} TP=${formatSpotUsd(st.openTpPrice!)} 残高=$${cashBalance.toFixed(2)}`
           );
           executedSyms.add(c.sym);
         }
@@ -1974,7 +1975,7 @@ export function startBot() {
           leg.openTpPrice = null;
           if (restored.positionType && restored.entryPrice !== null) {
             console.log(
-              `[BOT INIT] restored ${sym} position=${restored.positionType} entry=${restored.entryPrice.toFixed(6)} qty=${leg.positionQty}`
+              `[BOT INIT] restored ${sym} position=${restored.positionType} entry=${formatSpotUsd(restored.entryPrice)} qty=${leg.positionQty}`
             );
           }
         }

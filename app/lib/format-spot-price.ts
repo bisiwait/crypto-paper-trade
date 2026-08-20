@@ -1,3 +1,5 @@
+import { spotUsdFractionDigits } from "@/src/lib/format-spot-usd";
+
 /**
  * スポットの「単価」表示用。PEPE 等の低単価で $0.00 にならないよう、USD 時は最大 8 桁まで。
  * 評価額・PnL などの集計は `formatMoney` のまま。
@@ -19,8 +21,7 @@ export function formatSpotUnitPrice(
       maximumFractionDigits: maxFrac,
     }).format(jpy);
   }
-  const abs = Math.abs(usd);
-  const maxFrac = abs < 0.00000001 ? 8 : abs < 0.0001 ? 8 : abs < 0.01 ? 8 : abs < 1 ? 8 : abs < 1000 ? 4 : 2;
+  const maxFrac = spotUsdFractionDigits(usd);
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",

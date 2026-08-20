@@ -227,7 +227,9 @@ export default function Home() {
   useEffect(() => {
     const seeded = readAllMarkPricesFromLocalCache();
     if (Object.keys(seeded).length > 0) {
-      setMarkPrices((prev) => ({ ...seeded, ...prev }));
+      queueMicrotask(() => {
+        setMarkPrices((prev) => ({ ...seeded, ...prev }));
+      });
     }
   }, [activePair]);
 
@@ -976,7 +978,7 @@ export default function Home() {
                   </span>
                 </>
               ) : metrics.latestTradeForActivePair ? (
-                `選択ペアの最新: ${metrics.latestTradeForActivePair.side} @ ${formatMoney(metrics.latestTradeForActivePair.price)}`
+                `選択ペアの最新: ${metrics.latestTradeForActivePair.side} @ ${formatSpotUnitPrice(metrics.latestTradeForActivePair.price, currency, usdJpyRate)}`
               ) : (
                 "未保有"
               )}
@@ -1286,13 +1288,13 @@ export default function Home() {
                       </td>
                       <td className="px-4 py-3 text-zinc-300">{trade.symbol}</td>
                       <td className="px-4 py-3 text-right">
-                        {formatMoney(trade.price)}
+                        {formatSpotUnitPrice(trade.price, currency, usdJpyRate)}
                       </td>
                       <td className="px-4 py-3 text-right text-zinc-300">
-                        {formatMoney(trade.averageprice ?? trade.price)}
+                        {formatSpotUnitPrice(trade.averageprice ?? trade.price, currency, usdJpyRate)}
                       </td>
                       <td className="px-4 py-3 text-right text-zinc-300">
-                        {formatMoney(trade.triggerprice ?? trade.price)}
+                        {formatSpotUnitPrice(trade.triggerprice ?? trade.price, currency, usdJpyRate)}
                       </td>
                       <td className="px-4 py-3 text-right tabular-nums text-zinc-300">
                         {positionSizePctDisplay(trade)}
