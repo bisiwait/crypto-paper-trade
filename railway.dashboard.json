@@ -2,7 +2,7 @@
   "$schema": "https://railway.com/railway.schema.json",
   "build": {
     "builder": "DOCKERFILE",
-    "dockerfilePath": "Dockerfile.dashboard",
+    "dockerfilePath": "Dockerfile",
     "watchPatterns": [
       "app/**",
       "src/**",
@@ -12,7 +12,7 @@
       "package.json",
       "package-lock.json",
       "tsconfig.json",
-      "Dockerfile.dashboard",
+      "Dockerfile",
       "railway.dashboard.json"
     ]
   },
