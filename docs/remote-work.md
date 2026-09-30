@@ -41,9 +41,12 @@ Railway の **Variables** で値を変更 → 自動で再デプロイされる�
 3. **Variables → Raw Editor** に `.env.local` の中身を貼り、さらに以下を追加:
 
 ```
+RAILWAY_DOCKERFILE_PATH=Dockerfile.dashboard
 DASHBOARD_BASIC_AUTH_USER=好きなID
 DASHBOARD_BASIC_AUTH_PASSWORD=長いランダムな文字列
 ```
+
+`RAILWAY_DOCKERFILE_PATH` はダッシュボード用 `Dockerfile.dashboard` を選ぶための変数（Config as Code 廃止後もこれで判別される）。これが無いとルートの `Dockerfile`＝ボットが起動し二重エントリーになる。
 
 4. デプロイ完了後、スマホで公開 URL を開き、ID / パスワードを入力して表示を確認。
 

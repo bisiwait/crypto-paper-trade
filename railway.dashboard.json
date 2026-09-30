@@ -1,8 +1,8 @@
 {
   "$schema": "https://railway.com/railway.schema.json",
   "build": {
-    "builder": "RAILPACK",
-    "buildCommand": "npm run build",
+    "builder": "DOCKERFILE",
+    "dockerfilePath": "Dockerfile.dashboard",
     "watchPatterns": [
       "app/**",
       "src/**",
@@ -12,11 +12,11 @@
       "package.json",
       "package-lock.json",
       "tsconfig.json",
+      "Dockerfile.dashboard",
       "railway.dashboard.json"
     ]
   },
   "deploy": {
-    "startCommand": "npm start",
     "restartPolicyType": "ALWAYS"
   }
 }
