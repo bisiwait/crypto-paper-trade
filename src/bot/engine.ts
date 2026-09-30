@@ -25,6 +25,15 @@ import {
 import { formatSpotUsd } from "../lib/format-spot-usd";
 import { parseWatchSymbolsFromEnv, TRADING_PAIRS } from "../lib/trading-pairs";
 import { adxAtEnd, rsiAtEnd, trendEntryStrengthScore } from "./trend-indicators";
+import type { BotBlockReason, BotStatusSymbol } from "../lib/bot-status";
+import {
+  ethCexInflowGuardConfigLabel,
+  evaluateEthCexInflowGuard,
+} from "../lib/eth-cex-inflow-guard";
+import {
+  btcCexInflowGuardConfigLabel,
+  evaluateBtcCexInflowGuard,
+} from "../lib/btc-cex-inflow-guard";
 /**
  * メインループ間隔（ms）。15m/1h スイング向けに既定 60s。`BOT_TICK_INTERVAL_MS` で上書き（15s〜120s にクランプ）。
  */
@@ -91,16 +100,72 @@ const RR_REWARD_MULT = Math.max(
   1.5,
   Number.parseFloat(process.env.BOT_RR_REWARD_MULT ?? "") || 1.5
 );
-/** 含み益がこの割合を超えたら損切を建値に引き上げ（ロング・ショート共通） */
-const BREAK_EVEN_UNREALIZED_FRAC = 0.003;
 /**
- * 利確方向の粗利益率が Taker 片道手数料の何倍以上ならエントリー可（MEXC 0.01% の 20 倍 = 0.2%）。
+ * 含み益がこの割合を超えたら損切を「建値＋往復手数料」側へ引き上げ。
+ * `BOT_BREAK_EVEN_UNREALIZED_FRAC`（例 0.015 = 1.5%）。0 で無効。既定 1.5%（旧 0.3% は手数料負けの主因）。
+ */
+const BREAK_EVEN_UNREALIZED_FRAC = (() => {
+  const d = Number.parseFloat(process.env.BOT_BREAK_EVEN_UNREALIZED_FRAC ?? "");
+  if (Number.isFinite(d) && d >= 0) return d;
+  return 0.015;
+})();
+/**
+ * 利確方向の粗利益率が Taker 片道手数料の何倍以上ならエントリー可（Binance 0.1%×25 = 2.5%）。
  * `BOT_MIN_TP_TO_TAKER_FEE_MULT` で上書き。
  */
 const MIN_TP_TO_TAKER_FEE_MULT = Math.max(
   1,
-  Number.parseFloat(process.env.BOT_MIN_TP_TO_TAKER_FEE_MULT ?? "20") || 20
+  Number.parseFloat(process.env.BOT_MIN_TP_TO_TAKER_FEE_MULT ?? "25") || 25
 );
+/** 純損連敗この回数で当日 UTC 新規停止。`BOT_CIRCUIT_LOSS_STREAK`（0=無効、既定 5） */
+const CIRCUIT_LOSS_STREAK = (() => {
+  const d = Number.parseInt(process.env.BOT_CIRCUIT_LOSS_STREAK ?? "5", 10);
+  if (!Number.isFinite(d) || d < 0) return 5;
+  return d;
+})();
+/** ADX 下限。`BOT_MIN_ADX`（0=無効、既定 22） */
+const MIN_ADX = (() => {
+  const d = Number.parseFloat(process.env.BOT_MIN_ADX ?? "22");
+  if (!Number.isFinite(d) || d < 0) return 22;
+  return d;
+})();
+/** ロング RSI 帯。`BOT_RSI_LONG_MIN` / `BOT_RSI_LONG_MAX` */
+const RSI_LONG_MIN = Number.parseFloat(process.env.BOT_RSI_LONG_MIN ?? "45") || 45;
+const RSI_LONG_MAX = Number.parseFloat(process.env.BOT_RSI_LONG_MAX ?? "70") || 70;
+/** ショート RSI 帯。`BOT_RSI_SHORT_MIN` / `BOT_RSI_SHORT_MAX` */
+const RSI_SHORT_MIN = Number.parseFloat(process.env.BOT_RSI_SHORT_MIN ?? "30") || 30;
+const RSI_SHORT_MAX = Number.parseFloat(process.env.BOT_RSI_SHORT_MAX ?? "55") || 55;
+/** 勢いスコア下限。`BOT_MIN_ENTRY_SCORE`（0=無効、既定 55） */
+const MIN_ENTRY_SCORE = (() => {
+  const d = Number.parseFloat(process.env.BOT_MIN_ENTRY_SCORE ?? "55");
+  if (!Number.isFinite(d) || d < 0) return 55;
+  return d;
+})();
+/**
+ * ショート新規を許可するか。`BOT_ALLOW_SHORTS`（既定 false）。
+ * 実績で 12 ラウンド中 TP 1 件（純損 -$12.6）だったため、既定では停止する。
+ */
+const ALLOW_SHORTS = (process.env.BOT_ALLOW_SHORTS ?? "false").toLowerCase() === "true";
+/**
+ * エントリー時に許容する EMA20 からの最大乖離（割合）。
+ * `BOT_MAX_EMA20_STRETCH_FRAC`（0=無効、既定 0.008 = 0.8%）。
+ * 伸び切った所への飛び乗り（＝押し戻しで即 SL）を防ぐ。
+ */
+const MAX_EMA20_STRETCH_FRAC = (() => {
+  const d = Number.parseFloat(process.env.BOT_MAX_EMA20_STRETCH_FRAC ?? "0.008");
+  if (!Number.isFinite(d) || d < 0) return 0.008;
+  return d;
+})();
+/**
+ * パーフェクトオーダー成立から何本以内の確定足ならエントリー可か（シグナル鮮度）。
+ * `BOT_MAX_SIGNAL_AGE_BARS`（0=無効、既定 6）。
+ * 「状態」ではなく「発生イベント」に近づけ、トレンド終盤での参加を避ける。
+ */
+const MAX_SIGNAL_AGE_BARS = (() => {
+  const d = Number.parseInt(process.env.BOT_MAX_SIGNAL_AGE_BARS ?? "6", 10);
+  if (!Number.isFinite(d) || d < 0) return 6;
+  return d;
+})();
 /** 履歴に quantity が無い行のフォールバック数量 */
 const DEFAULT_POSITION_QTY = 1;
 /**
@@ -150,15 +215,18 @@ function computeSpotOrderQtyUsdNotional(params: {
   return { qty, positionSizePct };
 }
 /**
- * 決済後、次の新規シグナルまで待つ時間（ms）。スイング向け最低 2 時間。
- * `BOT_ENTRY_COOLDOWN_MS` でそれ以上に延ばすことのみ可（未満は 2h に切り上げ）。
+ * 決済後、次の新規シグナルまで待つ時間（ms）。
+ * `BOT_ENTRY_COOLDOWN_MS`（未設定は 60 分、下限 15 分・上限 12 時間）。
  */
 const TRADE_COOLDOWN_MS = (() => {
-  const floorMs = 2 * 60 * 60 * 1000;
+  const defaultMs = 60 * 60 * 1000;
   const parsed = Number.parseInt(process.env.BOT_ENTRY_COOLDOWN_MS ?? "", 10);
-  const fromEnv =
-    Number.isFinite(parsed) && parsed > 0 ? parsed : floorMs;
-  return Math.max(floorMs, fromEnv);
+  const raw = Number.isFinite(parsed) && parsed > 0 ? parsed : defaultMs;
+  return Math.min(12 * 60 * 60 * 1000, Math.max(15 * 60 * 1000, raw));
+})();
+const TRADE_COOLDOWN_LABEL = (() => {
+  const m = Math.round(TRADE_COOLDOWN_MS / 60_000);
+  return m >= 60 ? `${(m / 60).toFixed(m % 60 === 0 ? 0 : 1)}h` : `${m}m`;
 })();
 
 const TICKER_TIMEOUT_MS = Math.max(
@@ -179,7 +247,7 @@ function utcCalendarDayIso(ms: number): string {
 }
 
 /**
- * 新規エントリーを許可する銘柄。既定は BTC/SOL/ETH のみ（AVAX/PEPE は監視のみ）。
+ * 新規エントリーを許可する銘柄。既定は BTC/SOL/ETH のみ（ZEC は監視のみ）。
  * `BOT_TRADE_SYMBOLS` を "BTC/USDT,ETH/USDT" のように指定すると、その一覧で上書き。
  */
 const BOT_TRADABLE_SYMBOLS = (() => {
@@ -367,6 +435,14 @@ function evaluateSwingTrendSignal(params: {
   trendBlocksLong: boolean;
   swingLowForLong: number | null;
   swingHighForShort: number | null;
+  /** 確定終値の EMA20 からの乖離（符号付き割合）。EMA 未確定なら null */
+  ema20StretchFrac: number | null;
+  /**
+   * パーフェクトオーダーが連続成立している確定足の本数。
+   * 1 = 直近足で初成立（最も鮮度が高い）。不成立なら null。
+   */
+  perfectLongAgeBars: number | null;
+  perfectShortAgeBars: number | null;
 } {
   const { closes, highs, lows, lastClosedIdx, lookback } = params;
   const closedClose =
@@ -404,6 +480,30 @@ function evaluateSwingTrendSignal(params: {
     ? swingHighInRange(highs, lastClosedIdx, lookback)
     : null;
 
+  const ema20StretchFrac =
+    closedClose !== null && ema20 !== null && ema20 > 0
+      ? (closedClose - ema20) / ema20
+      : null;
+
+  /** 直近足から過去へ遡り、同じ向きのパーフェクトオーダーが何本続いているかを数える */
+  const countPerfectAge = (side: "LONG" | "SHORT"): number | null => {
+    const active = side === "LONG" ? perfectLong : perfectShort;
+    if (!active) return null;
+    /** 打ち切り本数。鮮度判定に必要な範囲＋1 本だけ見れば足りる */
+    const limit = MAX_SIGNAL_AGE_BARS > 0 ? MAX_SIGNAL_AGE_BARS + 1 : 1;
+    let age = 0;
+    for (let i = lastClosedIdx; i >= 0 && age < limit; i -= 1) {
+      const c = closes[i];
+      const f = emaAtEnd(closes, i, EMA_FAST);
+      const s = emaAtEnd(closes, i, EMA_SLOW);
+      if (c === undefined || f === null || s === null || !Number.isFinite(c) || c <= 0) break;
+      const held = side === "LONG" ? c > f && f > s : c < f && f < s;
+      if (!held) break;
+      age += 1;
+    }
+    return age > 0 ? age : null;
+  };
+
   return {
     perfectLong,
     perfectShort,
@@ -415,6 +515,9 @@ function evaluateSwingTrendSignal(params: {
     trendBlocksLong,
     swingLowForLong,
     swingHighForShort,
+    ema20StretchFrac,
+    perfectLongAgeBars: countPerfectAge("LONG"),
+    perfectShortAgeBars: countPerfectAge("SHORT"),
   };
 }
 
@@ -549,6 +652,37 @@ async function insertTrade(params: {
   return true;
 }
 
+/**
+ * ボットの待機理由スナップショットを `bot_status`（単一行）へ上書き保存する。
+ * ダッシュボードが「なぜノーポジションか」を表示するために読む。
+ * テーブル未作成でも運用は止めないため、失敗は一度だけ警告して以後は黙る。
+ */
+let botStatusWriteWarned = false;
+async function upsertBotStatus(payload: {
+  symbols: BotStatusSymbol[];
+  globalBlock: string | null;
+}): Promise<void> {
+  if (!isSupabaseConfigured || !supabase) return;
+
+  const { error } = await supabase.from("bot_status").upsert(
+    {
+      id: 1,
+      symbols: payload.symbols,
+      global_block: payload.globalBlock,
+      updatedat: new Date().toISOString(),
+    },
+    { onConflict: "id" }
+  );
+
+  if (error && !botStatusWriteWarned) {
+    botStatusWriteWarned = true;
+    console.warn(
+      `[BOT STATUS] bot_status の更新に失敗しました（ダッシュボードの理由表示のみ影響、売買は継続）: ${error.message}` +
+        ` — supabase/migrations/20260829100000_bot_status_entry_reasons.sql を適用してください`
+    );
+  }
+}
+
 /** ペーパー現金の唯一のソース。取引所 fetchBalance の成否に依存しない。 */
 async function loadLatestBalance(defaultBalance: number): Promise<number> {
   if (!isSupabaseConfigured || !supabase) {
@@ -559,6 +693,7 @@ async function loadLatestBalance(defaultBalance: number): Promise<number> {
     .from("balances")
     .select("balance")
     .order("executedat", { ascending: false })
+    .order("id", { ascending: false })
     .limit(1)
     .maybeSingle();
 
@@ -746,6 +881,8 @@ function buildWaitingStatusLine(params: {
   entryBlockedTrendFilter?: boolean;
   entryBlockedCircuitBreaker?: boolean;
   entryBlockedByTradableList?: boolean;
+  entryBlockedQuality?: boolean;
+  entryBlockedCexInflow?: boolean;
 }): string {
   const {
     symbol,
@@ -771,6 +908,8 @@ function buildWaitingStatusLine(params: {
     entryBlockedTrendFilter = false,
     entryBlockedCircuitBreaker = false,
     entryBlockedByTradableList = false,
+    entryBlockedQuality = false,
+    entryBlockedCexInflow = false,
   } = params;
 
   if (!ohlcvBarsOk) {
@@ -789,7 +928,7 @@ function buildWaitingStatusLine(params: {
         : remMin > 0
           ? `${remMin}m ${remSec}s`
           : `${remSec}s`;
-    return `[WAITING] 決済後クールダウン 残り ${remLabel}（最低 2h） · ${symbol} ${formatSpotUsd(lastPrice)}`;
+    return `[WAITING] 決済後クールダウン 残り ${remLabel}（設定 ${TRADE_COOLDOWN_LABEL}） · ${symbol} ${formatSpotUsd(lastPrice)}`;
   }
 
   if (positionType === null) {
@@ -803,8 +942,17 @@ function buildWaitingStatusLine(params: {
         : "",
       entryBlockedBtcRegime ? "BTC地合い（アルトロング見送り）" : "",
       entryBlockedTrendFilter ? "EMA長期トレンド逆行" : "",
-      entryBlockedCircuitBreaker ? "3連敗サーキット（本日UTC停止）" : "",
+      entryBlockedCircuitBreaker
+        ? CIRCUIT_LOSS_STREAK > 0
+          ? `${CIRCUIT_LOSS_STREAK}連敗サーキット（本日UTC停止）`
+          : "サーキット（本日UTC停止）"
+        : "",
       entryBlockedByTradableList ? "BOT_TRADE_SYMBOLS 対象外" : "",
+      entryBlockedQuality ? "ADX/RSI/スコア/EMA20乖離/鮮度のいずれか不足" : "",
+      entryBlockedCexInflow
+        ? "ETH: 大口→CEX流入が強くロング見送り"
+        : "",
+      !ALLOW_SHORTS && perfectShort ? "ショート新規は停止中（BOT_ALLOW_SHORTS）" : "",
     ]
       .filter(Boolean)
       .join(" · ");
@@ -869,11 +1017,10 @@ function defaultSymbolLeg(): SymbolLeg {
   };
 }
 
-/** SOL/AVAX/PEPE のロングのみ BTC 地合いフィルター対象（ETH/BTC は除外） */
+/** SOL/ZEC のロングのみ BTC 地合いフィルター対象（ETH/BTC は除外） */
 const ALT_SYMBOLS_BTC_LONG_FILTER: readonly string[] = [
   TRADING_PAIRS.SOL,
-  TRADING_PAIRS.AVAX,
-  TRADING_PAIRS.PEPE,
+  TRADING_PAIRS.ZEC,
 ];
 
 function isAltSymbolForBtcLongFilter(sym: string): boolean {
@@ -1081,7 +1228,7 @@ export function startBot() {
     `[BOT SIM FEE] ${paperFeeExchangeId}: Taker ${(paperTakerRate * 100).toFixed(4)}%/片道 · 往復 ≈ ${(roundTripFeeRate * 100).toFixed(4)}%（名目） | 利確粗利の下限 ≥ Taker×${MIN_TP_TO_TAKER_FEE_MULT} = ${(minGrossTpFromFee * 100).toFixed(3)}%（期待値フィルター）`
   );
   console.log(
-    `[BOT ENTRY] watch=${parseWatchSymbolsFromEnv().join(",")} tradable=${Array.from(BOT_TRADABLE_SYMBOLS).join(",")} tickMs=${INTERVAL_MS} OHLCV=${BOT_OHLCV_TIMEFRAME} pollMs=${BOT_OHLCV_POLL_MS} EMA=${EMA_FAST}/${EMA_SLOW}/trend${EMA_TREND_FILTER} minBars=${MIN_CLOSED_BARS} ohlcvLimit=${OHLCV_BAR_LIMIT} スイング参照=${SWING_LOOKBACK_BARS}本 RR=1:${RR_REWARD_MULT} maxGrossLoss=$${MAX_GROSS_LOSS_USD_PER_TRADE.toFixed(2)}/trade riskEnv=${(BOT_RISK_PER_TRADE * 100).toFixed(2)}%→実効${(effectiveRiskFraction * 100).toFixed(2)}% 1トレード≤${(BOT_MAX_RISK_PER_TRADE_CAP * 100).toFixed(0)}% 同時≤${BOT_MAX_CONCURRENT_POSITIONS}銘柄 合計名目≤${(BOT_MAX_PORTFOLIO_NOTIONAL_FRACTION * 100).toFixed(0)}% クールダウンMs=${TRADE_COOLDOWN_MS}（銘柄別） circuit=3連敗で当日UTC新規停止 waitLogMs=${WAIT_STATUS_LOG_MS} verbose=${BOT_VERBOSE_LOGS} logFile=${process.env.BOT_LOG_FILE?.trim() || "off"} initAttempts≤${BOT_INIT_MAX_ATTEMPTS} tickFailExit≤${BOT_UNSINKABLE_MAX_TICK_FAILURES} processFatalExit≤${BOT_UNSINKABLE_MAX_PROCESS_FATALS}`
+    `[BOT ENTRY] watch=${parseWatchSymbolsFromEnv().join(",")} tradable=${Array.from(BOT_TRADABLE_SYMBOLS).join(",")} tickMs=${INTERVAL_MS} OHLCV=${BOT_OHLCV_TIMEFRAME} pollMs=${BOT_OHLCV_POLL_MS} EMA=${EMA_FAST}/${EMA_SLOW}/trend${EMA_TREND_FILTER} minBars=${MIN_CLOSED_BARS} ohlcvLimit=${OHLCV_BAR_LIMIT} スイング参照=${SWING_LOOKBACK_BARS}本 RR=1:${RR_REWARD_MULT} BE=${(BREAK_EVEN_UNREALIZED_FRAC * 100).toFixed(2)}% ADX≥${MIN_ADX} RSI-L=${RSI_LONG_MIN}-${RSI_LONG_MAX} RSI-S=${RSI_SHORT_MIN}-${RSI_SHORT_MAX} score≥${MIN_ENTRY_SCORE} EMA20乖離≤${(MAX_EMA20_STRETCH_FRAC * 100).toFixed(2)}% シグナル鮮度≤${MAX_SIGNAL_AGE_BARS}本 ショート=${ALLOW_SHORTS ? "許可" : "停止"} ${ethCexInflowGuardConfigLabel()} ${btcCexInflowGuardConfigLabel()} maxGrossLoss=$${MAX_GROSS_LOSS_USD_PER_TRADE.toFixed(2)}/trade riskEnv=${(BOT_RISK_PER_TRADE * 100).toFixed(2)}%→実効${(effectiveRiskFraction * 100).toFixed(2)}% 1トレード≤${(BOT_MAX_RISK_PER_TRADE_CAP * 100).toFixed(0)}% 同時≤${BOT_MAX_CONCURRENT_POSITIONS}銘柄 合計名目≤${(BOT_MAX_PORTFOLIO_NOTIONAL_FRACTION * 100).toFixed(0)}% クールダウンMs=${TRADE_COOLDOWN_MS}（銘柄別） circuit=${CIRCUIT_LOSS_STREAK > 0 ? `${CIRCUIT_LOSS_STREAK}連敗で当日UTC新規停止` : "off"} waitLogMs=${WAIT_STATUS_LOG_MS} verbose=${BOT_VERBOSE_LOGS} logFile=${process.env.BOT_LOG_FILE?.trim() || "off"} initAttempts≤${BOT_INIT_MAX_ATTEMPTS} tickFailExit≤${BOT_UNSINKABLE_MAX_TICK_FAILURES} processFatalExit≤${BOT_UNSINKABLE_MAX_PROCESS_FATALS}`
   );
   const legFee = (price: number, amount: number = DEFAULT_POSITION_QTY) =>
     paperTakerLegFeeUsd(paperFeeExchangeId, price, amount);
@@ -1094,18 +1241,19 @@ export function startBot() {
   let consecutiveTickFailures = 0;
   /** 純損ベースの連敗カウント（グローバル・銘柄横断） */
   let consecutiveLossStreak = 0;
-  /** 3連敗後に新規を止める UTC 暦日（YYYY-MM-DD）。翌 UTC 日で解除 */
+  /** 連敗後に新規を止める UTC 暦日（YYYY-MM-DD）。翌 UTC 日で解除 */
   let circuitBreakerUtcDay: string | null = null;
 
   const recordClosedTradeForCircuit = (netPnl: number, nowMs: number) => {
+    if (!(CIRCUIT_LOSS_STREAK > 0)) return;
     const day = utcCalendarDayIso(nowMs);
     if (netPnl < 0) {
       consecutiveLossStreak += 1;
-      if (consecutiveLossStreak >= 3) {
+      if (consecutiveLossStreak >= CIRCUIT_LOSS_STREAK) {
         circuitBreakerUtcDay = day;
         consecutiveLossStreak = 0;
         console.warn(
-          `[BOT CIRCUIT] 3連敗により UTC日 ${circuitBreakerUtcDay} の新規エントリーを停止します（翌UTC日0時以降に再開）`
+          `[BOT CIRCUIT] ${CIRCUIT_LOSS_STREAK}連敗により UTC日 ${circuitBreakerUtcDay} の新規エントリーを停止します（翌UTC日0時以降に再開）`
         );
       }
     } else {
@@ -1133,8 +1281,10 @@ export function startBot() {
         if (!symbolLegs.has(ws)) symbolLegs.set(ws, defaultSymbolLeg());
       }
 
-      const timestamp = new Date().toISOString();
       const nowMs = Date.now();
+      /** 同一 tick 内の INSERT が同じ timestamptz にならないよう 1ms ずつ進める */
+      let insertTsMs = nowMs;
+      const nextInsertIso = () => new Date(insertTsMs++).toISOString();
       const todayUtc = utcCalendarDayIso(nowMs);
       if (circuitBreakerUtcDay !== null && circuitBreakerUtcDay !== todayUtc) {
         circuitBreakerUtcDay = null;
@@ -1227,6 +1377,9 @@ export function startBot() {
                 trendBlocksLong: false,
                 swingLowForLong: null,
                 swingHighForShort: null,
+                ema20StretchFrac: null,
+                perfectLongAgeBars: null,
+                perfectShortAgeBars: null,
               };
 
         const ctxAvg =
@@ -1285,14 +1438,17 @@ export function startBot() {
           st.entryPrice !== null &&
           st.entryPrice > 0 &&
           st.openSlPrice !== null &&
-          st.openTpPrice !== null
+          st.openTpPrice !== null &&
+          BREAK_EVEN_UNREALIZED_FRAC > 0
         ) {
           const uL = (lastPrice - st.entryPrice) / st.entryPrice;
           if (!st.breakEvenArmed && uL >= BREAK_EVEN_UNREALIZED_FRAC) {
-            const newSl = Math.max(st.openSlPrice, st.entryPrice);
+            /** 建値＋往復手数料相当まで引き上げ（純微損の手数料負けを避ける） */
+            const feeAwareBe = st.entryPrice * (1 + roundTripFeeRate);
+            const newSl = Math.max(st.openSlPrice, feeAwareBe);
             if (Math.abs(newSl - st.openSlPrice) > st.entryPrice * 1e-9) {
               console.log(
-                `[BOT BE] ${sym} LONG 建値ロック 含み+${(uL * 100).toFixed(2)}% SL→${formatSpotUsd(newSl)}`
+                `[BOT BE] ${sym} LONG 手数料込みロック 含み+${(uL * 100).toFixed(2)}% SL→${formatSpotUsd(newSl)}`
               );
             }
             st.openSlPrice = newSl;
@@ -1304,14 +1460,16 @@ export function startBot() {
           st.entryPrice !== null &&
           st.entryPrice > 0 &&
           st.openSlPrice !== null &&
-          st.openTpPrice !== null
+          st.openTpPrice !== null &&
+          BREAK_EVEN_UNREALIZED_FRAC > 0
         ) {
           const uS = (st.entryPrice - lastPrice) / st.entryPrice;
           if (!st.breakEvenArmed && uS >= BREAK_EVEN_UNREALIZED_FRAC) {
-            const newSl = Math.min(st.openSlPrice, st.entryPrice);
+            const feeAwareBe = st.entryPrice * (1 - roundTripFeeRate);
+            const newSl = Math.min(st.openSlPrice, feeAwareBe);
             if (Math.abs(newSl - st.openSlPrice) > st.entryPrice * 1e-9) {
               console.log(
-                `[BOT BE] ${sym} SHORT 建値ロック 含み+${(uS * 100).toFixed(2)}% SL→${formatSpotUsd(newSl)}`
+                `[BOT BE] ${sym} SHORT 手数料込みロック 含み+${(uS * 100).toFixed(2)}% SL→${formatSpotUsd(newSl)}`
               );
             }
             st.openSlPrice = newSl;
@@ -1341,6 +1499,7 @@ export function startBot() {
             const netPnl = grossPnl - entryLegFee - exitLegFee;
             cashBalance += lastPrice * qty - exitLegFee;
 
+            const exitTs = nextInsertIso();
             await insertTrade({
               side: "SELL",
               symbol: sym,
@@ -1353,7 +1512,7 @@ export function startBot() {
               quantity: qty,
               positionSizePct: null,
               isTest: isExchangeTestnet,
-              executedAt: timestamp,
+              executedAt: exitTs,
             });
             const closeReason = isTakeProfit
               ? "SELL_TAKE_PROFIT"
@@ -1365,11 +1524,11 @@ export function startBot() {
               reason: closeReason,
               side: "SELL",
               price: lastPrice,
-              executedat: timestamp,
+              executedat: exitTs,
             });
             const exitLabel = isTakeProfit ? "利確" : maxUsdStop ? "最大USD損失成行" : "損切";
             console.log(
-              `[${timestamp}] [決済・ロング] ${sym} ${exitLabel} トリガー=${formatSpotUsd(triggerPrice)} 約定=${formatSpotUsd(lastPrice)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
+              `[${exitTs}] [決済・ロング] ${sym} ${exitLabel} トリガー=${formatSpotUsd(triggerPrice)} 約定=${formatSpotUsd(lastPrice)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
             );
             if (maxUsdStop) {
               console.warn(
@@ -1409,6 +1568,7 @@ export function startBot() {
             const netPnl = grossPnl - entryLegFee - exitLegFee;
             cashBalance -= lastPrice * qty + exitLegFee;
 
+            const exitTs = nextInsertIso();
             await insertTrade({
               side: "COVER",
               symbol: sym,
@@ -1421,7 +1581,7 @@ export function startBot() {
               quantity: qty,
               positionSizePct: null,
               isTest: isExchangeTestnet,
-              executedAt: timestamp,
+              executedAt: exitTs,
             });
             const closeReason = isTakeProfit
               ? "SHORT_COVER_TAKE_PROFIT"
@@ -1433,11 +1593,11 @@ export function startBot() {
               reason: closeReason,
               side: "BUY",
               price: lastPrice,
-              executedat: timestamp,
+              executedat: exitTs,
             });
             const exitLabel = isTakeProfit ? "利確" : maxUsdStop ? "最大USD損失成行" : "損切";
             console.log(
-              `[${timestamp}] [決済・ショート] ${sym} ${exitLabel} トリガー=${formatSpotUsd(triggerPrice)} 約定=${formatSpotUsd(lastPrice)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
+              `[${exitTs}] [決済・ショート] ${sym} ${exitLabel} トリガー=${formatSpotUsd(triggerPrice)} 約定=${formatSpotUsd(lastPrice)} 粗利益=${grossPnl.toFixed(2)} 手数料=${(entryLegFee + exitLegFee).toFixed(2)} 純益=${netPnl.toFixed(2)} 残高=$${cashBalance.toFixed(2)}`
             );
             if (maxUsdStop) {
               console.warn(
@@ -1456,7 +1616,8 @@ export function startBot() {
         }
       }
 
-      cashBalance = await safeLoadLatestBalance(INITIAL_BALANCE_USD);
+      // メモリ上の cashBalance を正とする。ここで DB 再読込すると、同一時刻の古い balances 行で
+      // 正しい現金（例: 買付後）が上書きされ、次の決済で約1ポジション分が二重計上される。
 
       const btcLegForFilter = symbolLegs.get(TRADING_PAIRS.BTC);
       type EntrySnap = {
@@ -1477,13 +1638,19 @@ export function startBot() {
         entryBlockedByTradableList: boolean;
         entryBlockedMaxSymbols: boolean;
         entryBlockedPortfolio: boolean;
+        entryBlockedQuality: boolean;
+        entryBlockedCexInflow: boolean;
         candidate: PlannedEntry | null;
       };
 
       const waitLines: string[] = [];
       const snaps: EntrySnap[] = [];
-      /** 3連敗サーキット: 当日 UTC の新規のみ停止（建玉の決済は上段で継続） */
+      /** 連敗サーキット: 当日 UTC の新規のみ停止（建玉の決済は上段で継続） */
       const haltNewEntries = circuitBreakerUtcDay === todayUtc;
+
+      /** ETH/BTC ロング専用: 大口→CEX 流入ガード（結果は数分キャッシュ） */
+      const ethCexGuard = await evaluateEthCexInflowGuard();
+      const btcCexGuard = await evaluateBtcCexInflowGuard();
 
       for (const sym of watchSymbols) {
         const lastPrice = marks[sym];
@@ -1514,6 +1681,9 @@ export function startBot() {
                 trendBlocksLong: false,
                 swingLowForLong: null,
                 swingHighForShort: null,
+                ema20StretchFrac: null,
+                perfectLongAgeBars: null,
+                perfectShortAgeBars: null,
               };
 
         const tickerMicroAvg =
@@ -1534,6 +1704,8 @@ export function startBot() {
         let entryBlockedInvalidBracket = false;
         let entryBlockedBtcRegime = false;
         let entryBlockedTrendFilter = false;
+        let entryBlockedQuality = false;
+        let entryBlockedCexInflow = false;
         const entryBlockedCircuitBreaker = haltNewEntries && st.positionType === null;
         const entryBlockedByTradableList =
           st.positionType === null && !BOT_TRADABLE_SYMBOLS.has(sym);
@@ -1614,9 +1786,6 @@ export function startBot() {
             entryBlockedBtcRegime = true;
           }
 
-          const longOk = longReadyBase && !longBtcBlocked && !sig.trendBlocksLong;
-          const shortOk = shortReadyBase && !sig.trendBlocksShort;
-
           const closedC =
             sig.closedClose !== null &&
             Number.isFinite(sig.closedClose) &&
@@ -1626,26 +1795,79 @@ export function startBot() {
           const rsi = rsiAtEnd(closes, lastClosedIdx);
           const adx = adxAtEnd(highs, lows, closes, lastClosedIdx);
 
-          const longScore = longOk
-            ? trendEntryStrengthScore({
-                side: "LONG",
-                rsi,
-                adx,
-                closedClose: closedC,
-                ema20: sig.ema20,
-                ema50: sig.ema50,
-              })
-            : -Infinity;
-          const shortScore = shortOk
-            ? trendEntryStrengthScore({
-                side: "SHORT",
-                rsi,
-                adx,
-                closedClose: closedC,
-                ema20: sig.ema20,
-                ema50: sig.ema50,
-              })
-            : -Infinity;
+          const adxOk = MIN_ADX <= 0 || (adx !== null && adx >= MIN_ADX);
+          const rsiLongOk =
+            rsi !== null && rsi >= RSI_LONG_MIN && rsi <= RSI_LONG_MAX;
+          const rsiShortOk =
+            rsi !== null && rsi >= RSI_SHORT_MIN && rsi <= RSI_SHORT_MAX;
+
+          const longScoreRaw = trendEntryStrengthScore({
+            side: "LONG",
+            rsi,
+            adx,
+            closedClose: closedC,
+            ema20: sig.ema20,
+            ema50: sig.ema50,
+          });
+          const shortScoreRaw = trendEntryStrengthScore({
+            side: "SHORT",
+            rsi,
+            adx,
+            closedClose: closedC,
+            ema20: sig.ema20,
+            ema50: sig.ema50,
+          });
+          const longScoreOk = MIN_ENTRY_SCORE <= 0 || longScoreRaw >= MIN_ENTRY_SCORE;
+          const shortScoreOk = MIN_ENTRY_SCORE <= 0 || shortScoreRaw >= MIN_ENTRY_SCORE;
+
+          /** EMA20 から伸び切った所での飛び乗りを拒否（押し戻しで即 SL になりやすい） */
+          const stretch = sig.ema20StretchFrac;
+          const stretchOk =
+            MAX_EMA20_STRETCH_FRAC <= 0 ||
+            (stretch !== null && Math.abs(stretch) <= MAX_EMA20_STRETCH_FRAC);
+
+          /** パーフェクトオーダー成立からの経過本数が浅いものだけ（トレンド終盤の参加を避ける） */
+          const freshOk = (age: number | null): boolean =>
+            MAX_SIGNAL_AGE_BARS <= 0 || (age !== null && age <= MAX_SIGNAL_AGE_BARS);
+          const longFreshOk = freshOk(sig.perfectLongAgeBars);
+          const shortFreshOk = freshOk(sig.perfectShortAgeBars);
+
+          const longQualityOk = adxOk && rsiLongOk && longScoreOk && stretchOk && longFreshOk;
+          const shortQualityOk =
+            ALLOW_SHORTS && adxOk && rsiShortOk && shortScoreOk && stretchOk && shortFreshOk;
+
+          if (
+            (longReadyBase && !longBtcBlocked && !sig.trendBlocksLong && !longQualityOk) ||
+            (shortReadyBase && !sig.trendBlocksShort && !shortQualityOk)
+          ) {
+            entryBlockedQuality = true;
+          }
+
+          const ethLongCexBlocked =
+            sym === "ETH/USDT" && ethCexGuard.blocked;
+          const btcLongCexBlocked =
+            sym === "BTC/USDT" && btcCexGuard.blocked;
+          if (
+            (ethLongCexBlocked || btcLongCexBlocked) &&
+            longReadyBase &&
+            !longBtcBlocked &&
+            !sig.trendBlocksLong &&
+            longQualityOk
+          ) {
+            entryBlockedCexInflow = true;
+          }
+
+          const longOk =
+            longReadyBase &&
+            !longBtcBlocked &&
+            !sig.trendBlocksLong &&
+            longQualityOk &&
+            !ethLongCexBlocked &&
+            !btcLongCexBlocked;
+          const shortOk = shortReadyBase && !sig.trendBlocksShort && shortQualityOk;
+
+          const longScore = longOk ? longScoreRaw : -Infinity;
+          const shortScore = shortOk ? shortScoreRaw : -Infinity;
 
           if (longOk && shortOk) {
             if (longScore >= shortScore) {
@@ -1706,6 +1928,8 @@ export function startBot() {
           entryBlockedByTradableList,
           entryBlockedMaxSymbols,
           entryBlockedPortfolio,
+          entryBlockedQuality,
+          entryBlockedCexInflow,
           candidate,
         });
       }
@@ -1806,6 +2030,7 @@ export function startBot() {
           st.openTpPrice = bracketExec.tp;
           st.breakEvenArmed = false;
           cashBalance -= requiredCash;
+          const entryTs = nextInsertIso();
           await insertTrade({
             side: "BUY",
             symbol: c.sym,
@@ -1818,20 +2043,20 @@ export function startBot() {
             quantity: qty,
             positionSizePct,
             isTest: isExchangeTestnet,
-            executedAt: timestamp,
+            executedAt: entryTs,
           });
           await insertBalance({
             balance: cashBalance,
             reason: "BUY_EXECUTED",
             side: "BUY",
             price: c.lastPrice,
-            executedat: timestamp,
+            executedat: entryTs,
           });
           console.log(
             `[STRATEGY] ${c.sym} RR 1:${RR_REWARD_MULT} LONG スイング安 (+${bracketExec.takeProfitPct.toFixed(2)}% / -${bracketExec.stopLossPct.toFixed(2)}%) 勢いスコア=${c.score.toFixed(1)}`
           );
           console.log(
-            `[${timestamp}] [新規・ロング] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=${formatSpotUsd(c.lastPrice)} SL=${formatSpotUsd(st.openSlPrice!)} TP=${formatSpotUsd(st.openTpPrice!)} 残高=$${cashBalance.toFixed(2)}`
+            `[${entryTs}] [新規・ロング] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=${formatSpotUsd(c.lastPrice)} SL=${formatSpotUsd(st.openSlPrice!)} TP=${formatSpotUsd(st.openTpPrice!)} 残高=$${cashBalance.toFixed(2)}`
           );
           executedSyms.add(c.sym);
         } else {
@@ -1843,6 +2068,7 @@ export function startBot() {
           st.openTpPrice = bracketExec.tp;
           st.breakEvenArmed = false;
           cashBalance += c.lastPrice * qty - shortEntryLegFee;
+          const entryTs = nextInsertIso();
           await insertTrade({
             side: "SHORT",
             symbol: c.sym,
@@ -1855,24 +2081,26 @@ export function startBot() {
             quantity: qty,
             positionSizePct,
             isTest: isExchangeTestnet,
-            executedAt: timestamp,
+            executedAt: entryTs,
           });
           await insertBalance({
             balance: cashBalance,
             reason: "SHORT_ENTRY_EXECUTED",
             side: "SHORT",
             price: c.lastPrice,
-            executedat: timestamp,
+            executedat: entryTs,
           });
           console.log(
             `[STRATEGY] ${c.sym} RR 1:${RR_REWARD_MULT} SHORT スイング高 (+${bracketExec.takeProfitPct.toFixed(2)}% / SL+${bracketExec.stopLossPct.toFixed(2)}%) 勢いスコア=${c.score.toFixed(1)}`
           );
           console.log(
-            `[${timestamp}] [新規・ショート] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=${formatSpotUsd(c.lastPrice)} SL=${formatSpotUsd(st.openSlPrice!)} TP=${formatSpotUsd(st.openTpPrice!)} 残高=$${cashBalance.toFixed(2)}`
+            `[${entryTs}] [新規・ショート] ${c.sym} qty=${qty} 名目≈${positionSizePct.toFixed(2)}% 建値=${formatSpotUsd(c.lastPrice)} SL=${formatSpotUsd(st.openSlPrice!)} TP=${formatSpotUsd(st.openTpPrice!)} 残高=$${cashBalance.toFixed(2)}`
           );
           executedSyms.add(c.sym);
         }
       }
+
+      const statusSymbols: BotStatusSymbol[] = [];
 
       for (const s of snaps) {
         const st = symbolLegs.get(s.sym)!;
@@ -1882,6 +2110,45 @@ export function startBot() {
           if (skippedDueToCap.has(s.sym)) maxSym = true;
           if (failPortfolioExec.has(s.sym)) portSym = true;
         }
+
+        /** 待機ログと同じ判定を、ダッシュボード向けに理由コードとして残す */
+        const blocks: BotBlockReason[] = [];
+        let cooldownRemainingMs: number | undefined;
+        if (st.positionType === null) {
+          if (!s.ohlcvBarsOk) {
+            blocks.push("OHLCV_NOT_READY");
+          } else if (s.entryCooldownActive && st.lastClosedAtMs !== null) {
+            blocks.push("COOLDOWN");
+            cooldownRemainingMs = Math.max(
+              0,
+              TRADE_COOLDOWN_MS - (nowMs - st.lastClosedAtMs)
+            );
+          } else {
+            if (s.entryBlockedByTradableList) blocks.push("NOT_TRADABLE");
+            if (s.entryBlockedCircuitBreaker) blocks.push("CIRCUIT_BREAKER");
+            if (maxSym) blocks.push("MAX_SYMBOLS");
+            if (portSym) blocks.push("PORTFOLIO_CAP");
+            if (s.entryBlockedTrendFilter) blocks.push("TREND_FILTER");
+            if (s.entryBlockedBtcRegime) blocks.push("BTC_REGIME");
+            if (s.entryBlockedQuality) blocks.push("QUALITY");
+            if (s.entryBlockedCexInflow) blocks.push("CEX_INFLOW");
+            if (s.entryBlockedByFeeFloor) blocks.push("FEE_FLOOR");
+            if (s.entryBlockedInvalidBracket) blocks.push("INVALID_BRACKET");
+            if (!ALLOW_SHORTS && s.perfectShort) blocks.push("SHORTS_DISABLED");
+            if (blocks.length === 0 && !s.perfectLong && !s.perfectShort) {
+              blocks.push("NO_SIGNAL");
+            }
+          }
+        }
+        statusSymbols.push({
+          symbol: s.sym,
+          position: st.positionType,
+          perfectLong: s.perfectLong,
+          perfectShort: s.perfectShort,
+          blocks,
+          cooldownRemainingMs,
+        });
+
         waitLines.push(
           buildWaitingStatusLine({
             symbol: s.sym,
@@ -1907,9 +2174,21 @@ export function startBot() {
             entryBlockedTrendFilter: s.entryBlockedTrendFilter,
             entryBlockedCircuitBreaker: s.entryBlockedCircuitBreaker,
             entryBlockedByTradableList: s.entryBlockedByTradableList,
+            entryBlockedQuality: s.entryBlockedQuality,
+            entryBlockedCexInflow: s.entryBlockedCexInflow,
           })
         );
       }
+
+      const circuitBlocksAll =
+        statusSymbols.length > 0 &&
+        statusSymbols.every((s) => s.blocks.includes("CIRCUIT_BREAKER"));
+      await upsertBotStatus({
+        symbols: statusSymbols,
+        globalBlock: circuitBlocksAll
+          ? `${CIRCUIT_LOSS_STREAK}連敗のサーキットブレーカーが作動中のため、本日（UTC）は新規エントリーを停止しています`
+          : null,
+      });
 
       if (nowMs - lastWaitStatusLogAt >= WAIT_STATUS_LOG_MS) {
         lastWaitStatusLogAt = nowMs;

@@ -663,6 +663,7 @@ export async function fetchLatestCashBalanceWithRetry(client: SupabaseClient): P
       .from("balances")
       .select("balance")
       .order("executedat", { ascending: false })
+      .order("id", { ascending: false })
       .limit(1)
       .maybeSingle();
     if (error) throw new Error(error.message);

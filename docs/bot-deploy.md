@@ -97,10 +97,26 @@ WantedBy=multi-user.target
 | 変数 | 説明 |
 |------|------|
 | `BOT_TICK_INTERVAL_MS` | メインループ間隔（既定 60000）。15m/1h スイング向け。15s〜120s にクランプ。 |
-| `BOT_OHLCV_TIMEFRAME` | `15m` / `30m` / `1h` / `4h`（既定 `15m`）。EMA20/50 + スイング SL + RR 1:2。 |
-| `BOT_OHLCV_POLL_MS` | OHLCV 再取得の最短間隔（未設定は 15m=60s、1h/4h=120s）。 |
-| `BOT_SWING_LOOKBACK_BARS` | 損切参照の直近確定足本数（既定 8、3〜30）。 |
-| `BOT_MIN_TP_TO_TAKER_FEE_MULT` | 利確粗利 ≥ Taker×この値（MEXC 既定 20 → 0.2%）。 |
+| `BOT_OHLCV_TIMEFRAME` | `15m` / `30m` / `1h` / `4h`（既定 `15m`）。EMA20/50 + スイング SL + RR。 |
+| `BOT_BREAK_EVEN_UNREALIZED_FRAC` | 含み益がこの割合以上で SL を建値＋往復手数料へ（例 `0.025`。`0` で無効）。 |
+| `BOT_MIN_ADX` | ADX 下限（既定 `22`。`0` で無効）。 |
+| `BOT_RSI_LONG_MIN` / `BOT_RSI_LONG_MAX` | ロング許可 RSI 帯（既定 45–70）。 |
+| `BOT_RSI_SHORT_MIN` / `BOT_RSI_SHORT_MAX` | ショート許可 RSI 帯（既定 30–55）。 |
+| `BOT_MIN_ENTRY_SCORE` | 勢いスコア下限（既定 `55`。`0` で無効）。 |
+| `BOT_ALLOW_SHORTS` | ショート新規を許可するか（既定 `false`）。実績で勝率が著しく低かったため既定停止。 |
+| `BOT_MAX_EMA20_STRETCH_FRAC` | 確定終値の EMA20 乖離がこの割合以内のみエントリー（既定 `0.008` = 0.8%。`0` で無効）。伸び切った所での飛び乗りを防ぐ。 |
+| `BOT_MAX_SIGNAL_AGE_BARS` | パーフェクトオーダー成立からこの本数以内の確定足のみエントリー（既定 `6`。`0` で無効）。トレンド終盤での参加を避ける。 |
+| `ETHERSCAN_API_KEY` | ETH オンチェーン監視・CEX 流入ガード用（無料可）。 |
+| `BOT_ETH_CEX_INFLOW_GUARD` | ETH ロング時に大口→CEX 流入で見送り（既定 `true`）。 |
+| `BOT_ETH_CEX_INFLOW_LOOKBACK_MS` | 流入判定の遡及時間（既定 8 時間 = `28800000`）。 |
+| `BOT_ETH_CEX_INFLOW_SUM_ETH` | 期間内の CEX 向け出金合計がこの ETH 以上なら見送り（既定 `500`）。 |
+| `BOT_ETH_CEX_INFLOW_SINGLE_ETH` | 単発の CEX 向け出金がこの ETH 以上なら見送り（既定 `200`）。 |
+| `BOT_BTC_CEX_INFLOW_GUARD` | BTC ロング時に主要 CEX へのオンチェーン大口流入で見送り（既定 `true`）。mempool.space。 |
+| `BOT_BTC_CEX_INFLOW_LOOKBACK_MS` | BTC 流入判定の遡及時間（既定 8 時間 = `28800000`）。 |
+| `BOT_BTC_CEX_INFLOW_SUM_BTC` | 期間内の CEX 入金合計がこの BTC 以上なら見送り（既定 `100`）。 |
+| `BOT_BTC_CEX_INFLOW_SINGLE_BTC` | 単発の CEX 入金がこの BTC 以上なら見送り（既定 `50`）。 |
+| `BTC_CEX_WATCH_LIMIT` | mempool 監視する名簿の優先上位件数（既定 `10`）。名簿再生成: `npx tsx scripts/build-btc-exchange-directory.ts`。 |
+| `BOT_MIN_TP_TO_TAKER_FEE_MULT` | 利確粗利 ≥ Taker×この値（Binance 既定 25 → 2.5%）。 |
 | `BOT_ENTRY_COOLDOWN_MS` | 決済後クールダウン（未設定でも最低 2 時間）。 |
 | `BOT_RISK_PER_TRADE` | 1 トレードの名目に使う現金の割合（例 `0.2` = 20%。既定 `0.05`）。エントリー直前に DB 残高を再読込し、手数料込みで超えないよう数量をクランプ。 |
 | `BOT_WAIT_LOG_MS` | `[WAITING]` 行の最短間隔（既定 120000 ms）。 |

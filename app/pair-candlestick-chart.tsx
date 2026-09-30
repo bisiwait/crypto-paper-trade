@@ -346,7 +346,10 @@ function PairCandlestickChartInner({
   const ohlcvTimeDebugKeyRef = useRef<string>("");
   /** ローソク・マーカーは USD 生値。軸ラベルのみ JPY 換算で読む */
   const chartAxisDisplayRef = useRef({ displayCurrency, usdJpyRate });
-  chartAxisDisplayRef.current = { displayCurrency, usdJpyRate };
+
+  useEffect(() => {
+    chartAxisDisplayRef.current = { displayCurrency, usdJpyRate };
+  }, [displayCurrency, usdJpyRate]);
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -418,7 +421,7 @@ function PairCandlestickChartInner({
     Boolean(ohlcvLoading && rawOhlcv === undefined && !ohlcvError);
 
   useEffect(() => {
-    setOhlcvSlowBanner(null);
+    queueMicrotask(() => setOhlcvSlowBanner(null));
     if (!ohlcvLoading || rawOhlcv !== undefined || ohlcvError) return undefined;
     const t = window.setTimeout(() => {
       setOhlcvSlowBanner("一時的な接続エラーです。リトライ中...");

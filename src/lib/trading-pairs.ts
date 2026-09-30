@@ -2,14 +2,13 @@
  * ダッシュボード・ボットで共有する取引ペア定義。
  * 銘柄を増やすときはこのオブジェクトにキーを足すだけ（他ファイルの配列と二重管理しない）。
  *
- * `BOT_WATCH_SYMBOLS`（カンマ区切り）は既定リストに「追加」され、既定の 5 銘柄は消えません。
+ * `BOT_WATCH_SYMBOLS`（カンマ区切り）は既定リストに「追加」され、既定の 4 銘柄は消えません。
  */
 export const TRADING_PAIRS = {
   BTC: "BTC/USDT",
   SOL: "SOL/USDT",
   ETH: "ETH/USDT",
-  AVAX: "AVAX/USDT",
-  PEPE: "PEPE/USDT",
+  ZEC: "ZEC/USDT",
 } as const;
 
 export type TradingPairKey = keyof typeof TRADING_PAIRS;
@@ -21,8 +20,7 @@ export const TRADING_PAIR_KEYS_ORDERED: TradingPairKey[] = [
   "BTC",
   "SOL",
   "ETH",
-  "AVAX",
-  "PEPE",
+  "ZEC",
 ];
 
 /** `TRADING_PAIR_KEYS_ORDERED` と同一（プルダウン等で利用） */

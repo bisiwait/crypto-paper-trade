@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useEffect, useMemo, useState } from "react";
+import useSWR from "swr";
 import type { AnalyticsApiResponse, AnalyticsRangeKey, AnalyticsSymbolRow } from "@/src/lib/performance-analytics";
 
 type ApiErrorBody = { ok: false; error: string };
@@ -67,12 +69,21 @@ function compareSymbolRows(a: AnalyticsSymbolRow, b: AnalyticsSymbolRow, key: So
   }
 }
 
+async function fetchAnalytics(range: AnalyticsRangeKey): Promise<AnalyticsApiResponse> {
+  const res = await fetch(`/api/analytics?range=${encodeURIComponent(range)}`, {
+    cache: "no-store",
+  });
+  const json = (await res.json()) as AnalyticsApiResponse | ApiErrorBody;
+  if (!res.ok || !("ok" in json) || json.ok === false) {
+    const msg = "ok" in json && json.ok === false ? json.error : `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return json;
+}
+
 export default function AnalyticsPage() {
   const [range, setRange] = useState<AnalyticsRangeKey>("all");
   const [sortKey, setSortKey] = useState<SortKey>("totalPnl");
-  const [data, setData] = useState<AnalyticsApiResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -84,30 +95,12 @@ export default function AnalyticsPage() {
     }
   }, []);
 
-  const load = useCallback(async (r: AnalyticsRangeKey) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/analytics?range=${encodeURIComponent(r)}`, {
-        cache: "no-store",
-      });
-      const json = (await res.json()) as AnalyticsApiResponse | ApiErrorBody;
-      if (!res.ok || !("ok" in json) || json.ok === false) {
-        const msg = "ok" in json && json.ok === false ? json.error : `HTTP ${res.status}`;
-        throw new Error(msg);
-      }
-      setData(json);
-    } catch (e: unknown) {
-      setData(null);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load(range);
-  }, [range, load]);
+  const {
+    data,
+    error: swrError,
+    isLoading: loading,
+  } = useSWR(["analytics", range] as const, ([, r]) => fetchAnalytics(r));
+  const error = swrError instanceof Error ? swrError.message : swrError ? String(swrError) : null;
 
   const sortedSymbols = useMemo(() => {
     if (!data?.symbols) return [];
@@ -134,12 +127,12 @@ export default function AnalyticsPage() {
               建玉の評価は常に全約定履歴でリプレイした上で行います。
             </p>
           </div>
-          <a
+          <Link
             href="/"
             className="shrink-0 rounded-lg border border-white/20 bg-white/5 px-4 py-2 text-sm font-medium text-sky-200 transition hover:bg-white/10"
           >
             ← Dashboard
-          </a>
+          </Link>
         </header>
 
         <div className="flex flex-wrap gap-2" role="tablist" aria-label="集計期間">

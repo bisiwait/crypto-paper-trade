@@ -16,7 +16,7 @@ import {
   formatBangkokTimeOnly,
   formatRelativeAgoBangkok,
 } from "./lib/dashboard-datetime";
-import { paperTakerLegFeeUsd } from "../src/exchanges/paper-fee-rates";
+import { getPaperTakerFeeRate, paperTakerLegFeeUsd } from "../src/exchanges/paper-fee-rates";
 import { MarketPricesProvider } from "./market-prices-context";
 import {
   TRADING_PAIRS,
@@ -24,7 +24,21 @@ import {
   type TradingPairKey,
   DEFAULT_TRADING_PAIR_KEY,
 } from "../src/lib/trading-pairs";
+import EquityChartClient, {
+  type ChartRange,
+  type EquityChartPoint,
+} from "./equity-chart-client";
+import WhaleMovesClient from "./whale-moves-client";
+import EthOnchainWhalesClient from "./eth-onchain-whales-client";
+import BtcOnchainCexClient from "./btc-onchain-cex-client";
 import { INITIAL_BALANCE_USD } from "../src/lib/constants";
+import {
+  botBlockReasonLabel,
+  parseBotStatusRow,
+  shortSymbol,
+  summarizeNoPositionReason,
+  type BotStatusPayload,
+} from "../src/lib/bot-status";
 import {
   type RoundTripSettlementMaps,
   type TradeSettlementRow,
@@ -65,6 +79,8 @@ function isTransientSupabaseFetchFailure(err: unknown): boolean {
 }
 const DASHBOARD_FEE_EXCHANGE_ID = clientMarketExchangeId();
 const DASHBOARD_MARKET_LABEL = DASHBOARD_FEE_EXCHANGE_ID.toUpperCase();
+const DASHBOARD_TAKER_FEE_PCT = getPaperTakerFeeRate(DASHBOARD_FEE_EXCHANGE_ID) * 100;
+const DASHBOARD_FEE_HINT = `${DASHBOARD_MARKET_LABEL} 現物 Taker ${DASHBOARD_TAKER_FEE_PCT.toFixed(2)}%`;
 
 type TradeRow = TradeSettlementRow;
 
@@ -141,6 +157,17 @@ type BalanceRow = {
   executedat: string;
 };
 
+/** 残り時間（ms）を「1h 5m」「45s」のような短いラベルにする */
+function formatRemainingLabel(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
 function normalizeLatestBalance(row: unknown): BalanceRow | null {
   if (!row || typeof row !== "object") return null;
   const o = row as Record<string, unknown>;
@@ -174,12 +201,108 @@ function normalizeBalanceHistory(rows: unknown): BalanceRow[] {
   return out;
 }
 
+/** 各 balances 時点の建玉を trades から復元し、建値評価の総資産パスを作る（過去価格 API 不要） */
+function buildEquityPathFromLedger(
+  balanceHistory: BalanceRow[],
+  trades: TradeRow[],
+  live?: { cash: number; equity: number; positionValue: number; atIso: string }
+): EquityChartPoint[] {
+  const chronologicalTrades = [...trades].sort((a, b) => {
+    const ta = new Date(a.executedat).getTime();
+    const tb = new Date(b.executedat).getTime();
+    if (ta !== tb) return ta - tb;
+    return Number(a.id ?? 0) - Number(b.id ?? 0);
+  });
+
+  const positions = new Map<string, { qty: number; entry: number }>();
+  let tradeIdx = 0;
+
+  const applyTrade = (trade: TradeRow) => {
+    const side = String(trade.side).toUpperCase();
+    const q = tradeQuantity(trade);
+    if (side === "BUY") {
+      positions.set(trade.symbol, { qty: q, entry: trade.price });
+    } else if (side === "SHORT") {
+      positions.set(trade.symbol, { qty: -q, entry: trade.price });
+    } else if (side === "SELL" || side === "COVER") {
+      positions.delete(trade.symbol);
+    }
+  };
+
+  const bookPositionValue = (): number => {
+    let v = 0;
+    for (const p of positions.values()) {
+      v += p.qty * p.entry;
+    }
+    return roundUsd2(v);
+  };
+
+  const points: EquityChartPoint[] = [];
+  for (const row of balanceHistory) {
+    const t = new Date(row.executedat).getTime();
+    if (!Number.isFinite(t)) continue;
+    while (tradeIdx < chronologicalTrades.length) {
+      const tr = chronologicalTrades[tradeIdx]!;
+      const tt = new Date(tr.executedat).getTime();
+      if (!Number.isFinite(tt) || tt > t) break;
+      applyTrade(tr);
+      tradeIdx += 1;
+    }
+    const cash = roundUsd2(row.balance);
+    const positionValue = bookPositionValue();
+    const equity = roundUsd2(cash + positionValue);
+    points.push({
+      equity,
+      cash,
+      positionValue,
+      executedAt: row.executedat,
+      timeLabel: formatBangkokDateTime(new Date(row.executedat)),
+    });
+  }
+
+  if (live) {
+    const liveAt = live.atIso;
+    const last = points[points.length - 1];
+    if (!last || last.executedAt !== liveAt) {
+      points.push({
+        equity: roundUsd2(live.equity),
+        cash: roundUsd2(live.cash),
+        positionValue: roundUsd2(live.positionValue),
+        executedAt: liveAt,
+        timeLabel: formatBangkokDateTime(new Date(liveAt)),
+      });
+    } else {
+      last.equity = roundUsd2(live.equity);
+      last.cash = roundUsd2(live.cash);
+      last.positionValue = roundUsd2(live.positionValue);
+    }
+  }
+
+  return points;
+}
+
+function filterEquityByRange(
+  points: EquityChartPoint[],
+  range: ChartRange,
+  nowMs: number
+): EquityChartPoint[] {
+  const lookbackMs =
+    range === "15m" ? 15 * 60_000 : range === "1h" ? 60 * 60_000 : 24 * 60 * 60_000;
+  const since = nowMs - lookbackMs;
+  const filtered = points.filter((p) => {
+    const t = new Date(p.executedAt).getTime();
+    return Number.isFinite(t) && t >= since;
+  });
+  if (filtered.length >= 2) return filtered;
+  // 点が足りないときは直近を可能な範囲で返す
+  return points.slice(-Math.max(2, Math.min(points.length, 24)));
+}
+
 function ChartDisabledSpeedMode() {
   return (
-    <section className="rounded-2xl border border-amber-400/35 bg-amber-950/30 p-6 text-center shadow-lg backdrop-blur-xl">
-      <p className="text-lg font-semibold tracking-tight text-amber-100">Chart Disabled (Speed Mode)</p>
-      <p className="mt-2 text-sm text-zinc-400">
-        OHLCV / 資産推移チャートの取得・描画は停止しています。最新価格（Ticker）のみ取得します。
+    <section className="rounded-2xl border border-amber-400/25 bg-amber-950/20 px-4 py-3 text-center backdrop-blur-xl">
+      <p className="text-sm font-medium text-amber-100/90">
+        銘柄ローソク足チャートは Speed Mode で停止中（Ticker のみ）
       </p>
     </section>
   );
@@ -203,7 +326,10 @@ export default function Home() {
   const [trades, setTrades] = useState<TradeRow[]>([]);
   const [latestBalance, setLatestBalance] = useState<BalanceRow | null>(null);
   const [balanceHistory, setBalanceHistory] = useState<BalanceRow[]>([]);
+  const [chartRange, setChartRange] = useState<ChartRange>("1d");
   const [latestTrade, setLatestTrade] = useState<TradeRow | null>(null);
+  /** ボットの待機理由スナップショット（bot_status 未作成なら null のまま） */
+  const [botStatus, setBotStatus] = useState<BotStatusPayload | null>(null);
   const [tradesLoading, setTradesLoading] = useState(true);
   /** 初回の Supabase ダッシュボード取得成功後 true（以降は前回データを表示しつつ再取得） */
   const [dashboardHydrated, setDashboardHydrated] = useState(false);
@@ -364,17 +490,25 @@ export default function Home() {
           { data: balanceData, error: balancesError },
           { data: balanceHistoryData, error: balanceHistoryError },
           { data: latestTradeData, error: latestTradeError },
+          { data: botStatusData, error: botStatusError },
         ] = await Promise.all([
           tradesQuery.abortSignal(sig),
           supabase
             .from("balances")
             .select("balance, executedat")
             .order("executedat", { ascending: false })
+            .order("id", { ascending: false })
             .limit(1)
             .abortSignal(sig)
             .maybeSingle(),
           balanceHistoryQuery.abortSignal(sig),
           latestTradeQuery.abortSignal(sig).maybeSingle(),
+          supabase
+            .from("bot_status")
+            .select("symbols, global_block, updatedat")
+            .eq("id", 1)
+            .abortSignal(sig)
+            .maybeSingle(),
         ]);
 
         if (tradesError) throw new Error(tradesError.message);
@@ -406,6 +540,13 @@ export default function Home() {
           setLatestBalance(normalizeLatestBalance(balanceData) ?? null);
           setBalanceHistory(normalizeBalanceHistory(balanceHistoryData));
           setLatestTrade((latestTradeData ?? null) as TradeRow | null);
+          /**
+           * bot_status はダッシュボードの補助情報。マイグレーション未適用でも
+           * 他の表示を落とさないため、エラー時は理由なし（null）として扱う。
+           */
+          setBotStatus(
+            botStatusError ? null : parseBotStatusRow(botStatusData as never)
+          );
           setTradesLoading(false);
           setError(null);
           clearScheduledDashboardRetry();
@@ -545,10 +686,12 @@ export default function Home() {
   );
 
   const metrics = useMemo(() => {
-    const chronological = [...trades].sort(
-      (a, b) =>
-        new Date(a.executedat).getTime() - new Date(b.executedat).getTime()
-    );
+    const chronological = [...trades].sort((a, b) => {
+      const d =
+        new Date(a.executedat).getTime() - new Date(b.executedat).getTime();
+      if (d !== 0) return d;
+      return (Number(a.id) || 0) - (Number(b.id) || 0);
+    });
 
     let cashReplayed = INITIAL_BALANCE_USD;
     let cumulativeNetPnl = 0;
@@ -659,6 +802,48 @@ export default function Home() {
     );
     const winRate = closedTrades.length > 0 ? (winTrades.length / closedTrades.length) * 100 : 0;
 
+    const perSymbolMap = new Map<
+      string,
+      { closed: number; wins: number; losses: number; breakeven: number; netPnl: number }
+    >();
+    for (const trade of closedTrades) {
+      const sym = trade.symbol.trim();
+      const net = displayNetPnlForClosingRow(trade, closingSettlement) ?? 0;
+      const cur = perSymbolMap.get(sym) ?? {
+        closed: 0,
+        wins: 0,
+        losses: 0,
+        breakeven: 0,
+        netPnl: 0,
+      };
+      cur.closed += 1;
+      cur.netPnl += net;
+      if (net > 0) cur.wins += 1;
+      else if (net < 0) cur.losses += 1;
+      else cur.breakeven += 1;
+      perSymbolMap.set(sym, cur);
+    }
+    const perSymbolStats = TRADING_PAIR_KEYS_ORDERED.map((key) => {
+      const symbol = TRADING_PAIRS[key];
+      const row = perSymbolMap.get(symbol) ?? {
+        closed: 0,
+        wins: 0,
+        losses: 0,
+        breakeven: 0,
+        netPnl: 0,
+      };
+      return {
+        key,
+        symbol,
+        closed: row.closed,
+        wins: row.wins,
+        losses: row.losses,
+        breakeven: row.breakeven,
+        netPnl: roundUsd2(row.netPnl),
+        winRate: row.closed > 0 ? (row.wins / row.closed) * 100 : null,
+      };
+    });
+
     return {
       cash,
       openPositions,
@@ -673,8 +858,28 @@ export default function Home() {
       winTradesCount: winTrades.length,
       winRate,
       floatingPnlTotal,
+      perSymbolStats,
     };
   }, [trades, markPrices, activePairSymbol, latestTrade, latestBalance, closingSettlement]);
+
+  const equityChartData = useMemo(() => {
+    const nowMs = Date.now();
+    const full = buildEquityPathFromLedger(balanceHistory, trades, {
+      cash: metrics.cash,
+      equity: metrics.totalAsset,
+      positionValue: metrics.holdingsMarketValue,
+      atIso: new Date(nowMs).toISOString(),
+    });
+    const ranged = filterEquityByRange(full, chartRange, nowMs);
+    return ranged.map((p) => {
+      const d = new Date(p.executedAt);
+      const timeLabel =
+        chartRange === "1d"
+          ? formatBangkokDateTime(d)
+          : formatBangkokTimeOnly(d);
+      return { ...p, timeLabel };
+    });
+  }, [balanceHistory, trades, metrics.cash, metrics.totalAsset, metrics.holdingsMarketValue, chartRange]);
 
   const activePairTrades = useMemo(
     () =>
@@ -743,6 +948,12 @@ export default function Home() {
     return (notion / metrics.totalAsset) * 100;
   }, [metrics.openPositions, metrics.totalAsset]);
 
+  /** ノーポジション時に「なぜ建てていないか」を1文で説明する */
+  const noPositionReason = useMemo(
+    () => summarizeNoPositionReason(botStatus),
+    [botStatus]
+  );
+
   const netProfitColorClass =
     lifetimeNetPnlUsd > 0
       ? "text-green-500"
@@ -795,7 +1006,7 @@ export default function Home() {
                 </a>
               </p>
               <p className="mt-2 max-w-xl text-sm text-zinc-300">
-                ボットは BTC / SOL / ETH / AVAX / PEPE を既定で並行監視（`BOT_WATCH_SYMBOLS` は既定に追加）。チャート・履歴はヘッダーの取引ペアで切り替え。表示ペアは
+                ボットは BTC / SOL / ETH / ZEC を既定で並行監視（`BOT_WATCH_SYMBOLS` は既定に追加）。チャート・履歴はヘッダーの取引ペアで切り替え。表示ペアは
                 Supabase の active_pair と同期されます（約 10 秒ごと）。
               </p>
               <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -902,7 +1113,7 @@ export default function Home() {
           <article className="rounded-2xl border border-indigo-400/30 bg-indigo-500/10 p-5 shadow-lg shadow-indigo-500/10">
             <p className="text-sm text-indigo-200">累計損益（対軍資金・USD）</p>
             <p className="mt-2 text-xs text-indigo-100/90">
-              累計手数料（USD・DB 無し行は MEXC 現物 Taker 0.01% で推定）:{" "}
+              累計手数料（USD・DB 無し行は {DASHBOARD_FEE_HINT} で推定）:{" "}
               <span className="font-semibold text-amber-200">{formattedTotalFees}</span>
             </p>
             <p className="mt-3 text-xs uppercase tracking-wide text-indigo-300">
@@ -998,11 +1209,155 @@ export default function Home() {
                   </li>
                 ))}
               </ul>
-            ) : null}
+            ) : (
+              <div className="mt-3 rounded-xl border border-fuchsia-300/20 bg-black/20 p-3">
+                <p className="text-[11px] font-semibold text-fuchsia-200">
+                  ポジションを持っていない理由
+                </p>
+                {noPositionReason !== null ? (
+                  <p className="mt-1 text-xs leading-relaxed text-fuchsia-50/90">
+                    {noPositionReason}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs leading-relaxed text-fuchsia-100/70">
+                    ボットの稼働状況を取得できていません。ボットが停止しているか、
+                    `bot_status` テーブルが未作成の可能性があります。
+                  </p>
+                )}
+                {botStatus !== null && botStatus.symbols.length > 0 ? (
+                  <ul className="mt-2 space-y-1 text-[11px] text-fuchsia-100/85">
+                    {botStatus.symbols
+                      .filter((s) => s.position === null)
+                      .map((s) => (
+                        <li key={s.symbol}>
+                          <span className="font-medium text-fuchsia-100">
+                            {shortSymbol(s.symbol)}
+                          </span>{" "}
+                          {s.blocks.length === 0
+                            ? "エントリー条件を判定中"
+                            : s.blocks.map(botBlockReasonLabel).join(" / ")}
+                          {typeof s.cooldownRemainingMs === "number"
+                            ? `（残り ${formatRemainingLabel(s.cooldownRemainingMs)}）`
+                            : ""}
+                        </li>
+                      ))}
+                  </ul>
+                ) : null}
+                {botStatus !== null ? (
+                  <p className="mt-2 text-[10px] text-fuchsia-200/60">
+                    ボット更新: {formatBangkokTimeOnly(botStatus.updatedAt)}（
+                    {DASHBOARD_TIME_ZONE_SHORT_LABEL}）
+                  </p>
+                ) : null}
+              </div>
+            )}
           </article>
         </section>
 
         <ChartDisabledSpeedMode />
+
+        <EquityChartClient
+          chartData={equityChartData}
+          chartRange={chartRange}
+          onChartRangeChange={setChartRange}
+          formatUsd={formatUsdOnly}
+        />
+
+        <WhaleMovesClient
+          formatPrice={(value) => formatSpotUnitPrice(value, currency, usdJpyRate)}
+        />
+
+        <EthOnchainWhalesClient />
+
+        <BtcOnchainCexClient />
+
+        <section className="rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur-xl">
+          <div className="mb-3 flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <h3 className="text-base font-semibold text-zinc-100">銘柄別勝率</h3>
+              <p className="mt-1 text-xs text-zinc-500">
+                決済（SELL/COVER）のみ。勝ち = 純損益 &gt; 0。より詳しい分析は{" "}
+                <a href="/analytics" className="text-sky-300 underline-offset-2 hover:underline">
+                  Analytics
+                </a>
+                。
+              </p>
+            </div>
+            <p className="text-xs text-zinc-400 sm:shrink-0">
+              全体勝率 {metrics.winRate.toFixed(1)}%（{metrics.winTradesCount}/
+              {metrics.closedTradesCount}）
+            </p>
+          </div>
+          {!dashboardHydrated && tradesLoading ? (
+            <div className="h-28 animate-pulse rounded-xl border border-white/5 bg-zinc-800/35" />
+          ) : (
+            <div className="overflow-x-auto rounded-xl border border-white/10 bg-black/20">
+              <table className="w-full min-w-[520px] border-collapse text-left text-sm text-zinc-300">
+                <thead>
+                  <tr className="border-b border-white/10 text-xs uppercase tracking-wide text-zinc-500">
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">
+                      銘柄
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium text-right">
+                      決済数
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium text-right">
+                      勝 / 負
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium text-right">
+                      勝率
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium text-right">
+                      確定純損益
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {metrics.perSymbolStats.map((row) => (
+                    <tr key={row.symbol} className="border-b border-white/5 last:border-0">
+                      <td className="whitespace-nowrap px-3 py-2.5 font-medium text-zinc-100">
+                        <button
+                          type="button"
+                          className="text-left hover:text-sky-300"
+                          onClick={() => void updateActivePair(row.key)}
+                          disabled={savingPair}
+                          title="この銘柄の取引履歴を表示"
+                        >
+                          {row.symbol}
+                        </button>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
+                        {row.closed}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
+                        <span className="text-emerald-300">{row.wins}</span>
+                        <span className="text-zinc-500"> / </span>
+                        <span className="text-rose-300">{row.losses}</span>
+                        {row.breakeven > 0 ? (
+                          <span className="text-zinc-500">（建値 {row.breakeven}）</span>
+                        ) : null}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-semibold text-zinc-100">
+                        {row.winRate === null ? "—" : `${row.winRate.toFixed(1)}%`}
+                      </td>
+                      <td
+                        className={`whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-semibold ${
+                          row.netPnl > 0
+                            ? "text-emerald-300"
+                            : row.netPnl < 0
+                              ? "text-rose-300"
+                              : "text-zinc-400"
+                        }`}
+                      >
+                        {formatUsdOnly(row.netPnl)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
 
         <section className="rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur-xl">
           <div className="mb-3 flex items-center justify-between">
@@ -1182,14 +1537,37 @@ export default function Home() {
         </section>
 
         <section className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-xl backdrop-blur-xl md:p-6">
-          <div className="mb-4 flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-            <div>
+          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div className="min-w-0 flex-1">
               <h2 className="text-xl font-semibold">取引履歴（{activePairSymbol}）</h2>
               <p className="mt-1 max-w-2xl text-xs text-zinc-500">
-                表示は選択中のペアのみ。ポジションサイズはエントリー（BUY/SHORT）時に記録した「エントリー直前の現金に対する名目
+                表示は選択中のペアのみ。下のセレクトでも切り替えできます（ヘッダーの表示ペアと同期）。ポジションサイズはエントリー（BUY/SHORT）時に記録した「エントリー直前の現金に対する名目
                 %」。手数料額は各行の支出（fee 無しは Taker 推定）。純損益は決済行で確定値、OPEN 行は含み。金額は USD/JPY
                 切替に連動。
               </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <label htmlFor="history-pair-select" className="text-xs font-medium text-zinc-400">
+                  表示する取引ペア
+                </label>
+                <select
+                  id="history-pair-select"
+                  className="rounded-lg border border-white/20 bg-black/40 px-3 py-2 text-sm text-zinc-100 outline-none"
+                  value={activePair}
+                  onChange={(event) =>
+                    void updateActivePair(event.target.value as TradingPairKey)
+                  }
+                  disabled={savingPair}
+                >
+                  {TRADING_PAIR_KEYS_ORDERED.map((pairKey) => (
+                    <option key={pairKey} value={pairKey}>
+                      {pairKey} ({TRADING_PAIRS[pairKey]})
+                    </option>
+                  ))}
+                </select>
+                <span className="text-xs text-zinc-500">
+                  {savingPair ? "保存中…" : "ヘッダー・価格表示と同期"}
+                </span>
+              </div>
             </div>
             <p className="text-sm text-zinc-300 sm:shrink-0">
               {!dashboardHydrated && tradesLoading

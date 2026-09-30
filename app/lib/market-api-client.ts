@@ -11,7 +11,7 @@ import {
  */
 function readTickerClientTimeoutMs(): number {
   const n = Number.parseInt(String(process.env.NEXT_PUBLIC_MARKET_TICKER_CLIENT_TIMEOUT_MS ?? "").trim(), 10);
-  return Number.isFinite(n) && n >= 2_000 && n <= 60_000 ? n : 4_000;
+  return Number.isFinite(n) && n >= 2_000 && n <= 60_000 ? n : 8_000;
 }
 
 const TICKER_CLIENT_TIMEOUT_MS = readTickerClientTimeoutMs();

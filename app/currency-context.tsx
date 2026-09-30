@@ -52,7 +52,9 @@ export function CurrencyProvider({ children }: { children: React.ReactNode }) {
   const [currency, setCurrencyState] = useState<CurrencyCode>("USD");
 
   useLayoutEffect(() => {
-    setCurrencyState(getStoredCurrency());
+    queueMicrotask(() => {
+      setCurrencyState(getStoredCurrency());
+    });
   }, []);
   const { data, isLoading } = useSWR("fx-usdjpy", fetchUsdJpy, {
     refreshInterval: FX_REFRESH_MS,
