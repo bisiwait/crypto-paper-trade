@@ -29,6 +29,27 @@
 Railway の **Variables** で値を変更 → 自動で再デプロイされる。
 ローカルの `.env.local` も同じ値に揃えておくと混乱しない。
 
+## 1.5 ダッシュボードを Railway で公開（スマホ閲覧用）
+
+同じ Railway プロジェクトに 2 つ目のサービスとして追加する。ダッシュボードの API もサーバー側で Binance に接続するため、リージョンはボットと同じく Singapore / EU。
+
+1. プロジェクト画面右上「+ Add」→「GitHub Repo」→ `bisiwait/crypto-paper-trade`。
+2. 新サービスの **Settings**:
+   - **Config-as-code → Railway Config File** を `/railway.dashboard.json` にする（未設定だとボット用の `railway.json` = Dockerfile で起動してしまう）。
+   - **Region** を Southeast Asia (Singapore)。
+   - **Networking → Generate Domain** で公開 URL（`https://xxxx.up.railway.app`）を発行。
+3. **Variables → Raw Editor** に `.env.local` の中身を貼り、さらに以下を追加:
+
+```
+DASHBOARD_BASIC_AUTH_USER=好きなID
+DASHBOARD_BASIC_AUTH_PASSWORD=長いランダムな文字列
+```
+
+4. デプロイ完了後、スマホで公開 URL を開き、ID / パスワードを入力して表示を確認。
+
+`proxy.ts` が上記 2 変数の設定時だけ全ページ・全 API を Basic 認証で保護する（ローカルは未設定なので素通り）。
+このサービスはダッシュボード専用。`npm run bot` は起動しない（`startCommand` は `npm start`）。
+
 ## 2. ノート PC のセットアップ（初回のみ）
 
 OneDrive 配下ではなく、同期されない場所に clone する（`node_modules` の同期で重く・壊れやすくなるため）。
