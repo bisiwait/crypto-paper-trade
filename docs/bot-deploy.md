@@ -11,6 +11,10 @@ npx tsx scripts/run-bot.ts
 npm run bot
 ```
 
+## Railway（出先運用の既定）
+
+`railway.json` と手順は `docs/remote-work.md` を参照。リージョンは Singapore / EU（US は Binance が遮断）。
+
 ## Windows で常時実行（バックグラウンド）
 
 ### タスク スケジューラ
