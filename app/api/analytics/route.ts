@@ -21,8 +21,6 @@ import { TRADING_PAIR_KEYS_ORDERED, TRADING_PAIRS } from "@/src/lib/trading-pair
 
 export const dynamic = "force-dynamic";
 
-const TICKER_MS = 3000;
-
 function parseLastFromTicker(t: { last?: unknown; close?: unknown }): number | null {
   const lastRaw = t.last ?? t.close;
   const last =
@@ -32,7 +30,6 @@ function parseLastFromTicker(t: { last?: unknown; close?: unknown }): number | n
 }
 
 async function fetchTickerLastOrNull(ex: Exchange, symbol: string): Promise<number | null> {
-  ex.timeout = TICKER_MS;
   try {
     const t = await ex.fetchTicker(symbol);
     return parseLastFromTicker(t);

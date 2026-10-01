@@ -364,7 +364,10 @@ export default function Home() {
     let cancelled = false;
     const sym = TRADING_PAIRS[activePair];
 
+    let inFlight = false;
     const tick = () => {
+      if (inFlight) return;
+      inFlight = true;
       void (async () => {
         if (cancelled) return;
         setActivePairTickerInFlight(true);
@@ -377,6 +380,7 @@ export default function Home() {
         } catch (e) {
           console.warn("[dashboard] primary ticker failed", e);
         } finally {
+          inFlight = false;
           if (!cancelled) setActivePairTickerInFlight(false);
         }
       })();
@@ -597,24 +601,31 @@ export default function Home() {
   useEffect(() => {
     let cancelled = false;
 
+    let secondaryInFlight = false;
     const pollSecondaryMarkPrices = async () => {
-      const activeSym = TRADING_PAIRS[activePair];
-      const pairKeys = [...TRADING_PAIR_KEYS_ORDERED];
-      let anyOk = false;
-      for (const pairKey of pairKeys) {
-        if (cancelled) return;
-        const symbol = TRADING_PAIRS[pairKey];
-        if (symbol === activeSym) continue;
-        try {
-          const p = await fetchMarketTickerFromApi(symbol);
+      if (secondaryInFlight) return;
+      secondaryInFlight = true;
+      try {
+        const activeSym = TRADING_PAIRS[activePair];
+        const pairKeys = [...TRADING_PAIR_KEYS_ORDERED];
+        let anyOk = false;
+        for (const pairKey of pairKeys) {
           if (cancelled) return;
-          setMarkPrices((prev) => ({ ...prev, [symbol]: p }));
-          anyOk = true;
-        } catch {
-          /* 直前の確定値を維持 */
+          const symbol = TRADING_PAIRS[pairKey];
+          if (symbol === activeSym) continue;
+          try {
+            const p = await fetchMarketTickerFromApi(symbol);
+            if (cancelled) return;
+            setMarkPrices((prev) => ({ ...prev, [symbol]: p }));
+            anyOk = true;
+          } catch {
+            /* 直前の確定値を維持 */
+          }
         }
+        if (!cancelled && anyOk) setUpdatedAt(new Date());
+      } finally {
+        secondaryInFlight = false;
       }
-      if (!cancelled && anyOk) setUpdatedAt(new Date());
     };
 
     void pollSecondaryMarkPrices();

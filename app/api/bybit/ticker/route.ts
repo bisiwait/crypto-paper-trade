@@ -2,12 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { createReadonlyMarketExchange } from "@/app/api/_lib/market-ccxt";
 
 /** 後方互換: Bybit mainnet 固定 Ticker */
-const BYBIT_TICKER_TIMEOUT_MS = 3_000;
-
 export async function GET(req: NextRequest) {
   const symbol = req.nextUrl.searchParams.get("symbol")?.trim() || "BTC/USDT";
   const ex = createReadonlyMarketExchange("bybit");
-  ex.timeout = BYBIT_TICKER_TIMEOUT_MS;
   try {
     const t = await ex.fetchTicker(symbol);
     const lastRaw = t.last ?? t.close;
