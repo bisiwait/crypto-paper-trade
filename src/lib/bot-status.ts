@@ -45,7 +45,8 @@ export type BotBlockReason =
   | "NOT_TRADABLE"
   | "QUALITY"
   | "SHORTS_DISABLED"
-  | "CEX_INFLOW";
+  | "CEX_INFLOW"
+  | "YIELD_HOLD";
 
 const BLOCK_LABELS: Record<BotBlockReason, string> = {
   OHLCV_NOT_READY: "ローソク足データの準備中",
@@ -62,6 +63,7 @@ const BLOCK_LABELS: Record<BotBlockReason, string> = {
   QUALITY: "エントリー品質が基準未満（ADX／RSI／勢いスコア／EMA20 乖離／シグナル鮮度）",
   SHORTS_DISABLED: "下降シグナルだがショート新規は停止中",
   CEX_INFLOW: "主要取引所へのオンチェーン大口流入が強くロングを見送り（BTC/ETH）",
+  YIELD_HOLD: "日足終値がEMA200の下のため、現金で年7%を積算中",
 };
 
 /** 表示用の短い日本語ラベル */

@@ -25,6 +25,14 @@ import {
 import { formatSpotUsd } from "../lib/format-spot-usd";
 import { parseWatchSymbolsFromEnv, TRADING_PAIRS } from "../lib/trading-pairs";
 import { adxAtEnd, rsiAtEnd, trendEntryStrengthScore } from "./trend-indicators";
+import {
+  YIELD_TREND_APR,
+  YIELD_TREND_SYMBOLS,
+  YIELD_TREND_WEIGHT,
+  runYieldTrendTick,
+  type YieldTrendLeg,
+  type YieldTrendState,
+} from "./yield-trend";
 import type { BotBlockReason, BotStatusSymbol } from "../lib/bot-status";
 import {
   ethCexInflowGuardConfigLabel,
@@ -238,6 +246,11 @@ const TICKER_MAX_RETRIES = Math.min(
   Math.max(1, Number.parseInt(process.env.CCXT_TICKER_MAX_RETRIES ?? "3", 10) || 3)
 );
 const PAPER_TRADE_ONLY = (process.env.PAPER_TRADE_ONLY ?? "true").toLowerCase() === "true";
+/**
+ * 既定は日足 EMA200 のトレンド保有 + 現金の年7%。
+ * `BOT_STRATEGY=swing` のときだけ、従来の 1 時間足スイングに戻す。
+ */
+const USE_YIELD_TREND = (process.env.BOT_STRATEGY ?? "yield_trend").trim().toLowerCase() !== "swing";
 
 /** 1 トレードあたりの最大許容グロス損（USD）。軍資金の 1% 固定 → 成行の強制損切り閾値 */
 const MAX_GROSS_LOSS_USD_PER_TRADE = INITIAL_BALANCE_USD * 0.01;
@@ -1230,11 +1243,23 @@ export function startBot() {
   console.log(
     `[BOT ENTRY] watch=${parseWatchSymbolsFromEnv().join(",")} tradable=${Array.from(BOT_TRADABLE_SYMBOLS).join(",")} tickMs=${INTERVAL_MS} OHLCV=${BOT_OHLCV_TIMEFRAME} pollMs=${BOT_OHLCV_POLL_MS} EMA=${EMA_FAST}/${EMA_SLOW}/trend${EMA_TREND_FILTER} minBars=${MIN_CLOSED_BARS} ohlcvLimit=${OHLCV_BAR_LIMIT} スイング参照=${SWING_LOOKBACK_BARS}本 RR=1:${RR_REWARD_MULT} BE=${(BREAK_EVEN_UNREALIZED_FRAC * 100).toFixed(2)}% ADX≥${MIN_ADX} RSI-L=${RSI_LONG_MIN}-${RSI_LONG_MAX} RSI-S=${RSI_SHORT_MIN}-${RSI_SHORT_MAX} score≥${MIN_ENTRY_SCORE} EMA20乖離≤${(MAX_EMA20_STRETCH_FRAC * 100).toFixed(2)}% シグナル鮮度≤${MAX_SIGNAL_AGE_BARS}本 ショート=${ALLOW_SHORTS ? "許可" : "停止"} ${ethCexInflowGuardConfigLabel()} ${btcCexInflowGuardConfigLabel()} maxGrossLoss=$${MAX_GROSS_LOSS_USD_PER_TRADE.toFixed(2)}/trade riskEnv=${(BOT_RISK_PER_TRADE * 100).toFixed(2)}%→実効${(effectiveRiskFraction * 100).toFixed(2)}% 1トレード≤${(BOT_MAX_RISK_PER_TRADE_CAP * 100).toFixed(0)}% 同時≤${BOT_MAX_CONCURRENT_POSITIONS}銘柄 合計名目≤${(BOT_MAX_PORTFOLIO_NOTIONAL_FRACTION * 100).toFixed(0)}% クールダウンMs=${TRADE_COOLDOWN_MS}（銘柄別） circuit=${CIRCUIT_LOSS_STREAK > 0 ? `${CIRCUIT_LOSS_STREAK}連敗で当日UTC新規停止` : "off"} waitLogMs=${WAIT_STATUS_LOG_MS} verbose=${BOT_VERBOSE_LOGS} logFile=${process.env.BOT_LOG_FILE?.trim() || "off"} initAttempts≤${BOT_INIT_MAX_ATTEMPTS} tickFailExit≤${BOT_UNSINKABLE_MAX_TICK_FAILURES} processFatalExit≤${BOT_UNSINKABLE_MAX_PROCESS_FATALS}`
   );
+  console.log(
+    USE_YIELD_TREND
+      ? `[BOT STRATEGY] yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%を複利積算。${YIELD_TREND_SYMBOLS.join(",")} は日足終値が EMA200 を上回っているときだけ資産の ${(YIELD_TREND_WEIGHT * 100).toFixed(0)}% をロングし、下回ったら手仕舞う。1時間足スイングの新規は停止。BOT_STRATEGY=swing で旧ルール`
+      : "[BOT STRATEGY] swing: 従来の時間足スイング。現金の年7%積算は行わない"
+  );
   const legFee = (price: number, amount: number = DEFAULT_POSITION_QTY) =>
     paperTakerLegFeeUsd(paperFeeExchangeId, price, amount);
 
   const symbolLegs = new Map<string, SymbolLeg>();
   let cashBalance = INITIAL_BALANCE_USD;
+  const yieldTrendState: YieldTrendState = {
+    cashBalance: INITIAL_BALANCE_USD,
+    lastYieldAtMs: 0,
+    pendingYieldUsd: 0,
+    lastYieldPersistAtMs: 0,
+    dailyCache: new Map(),
+  };
   let tickInFlight = false;
   let lastWaitStatusLogAt = 0;
   /** 外側 catch に入った連続回数（不沈艦: 上限で終了） */
@@ -1322,6 +1347,29 @@ export function startBot() {
           console.log(
             `[WAITING] 全銘柄で有効な last が取得できませんでした: ${watchSymbols.join(", ")}`
           );
+        }
+        return;
+      }
+
+      if (USE_YIELD_TREND) {
+        yieldTrendState.cashBalance = cashBalance;
+        const lines = await runYieldTrendTick({
+          exchange,
+          nowMs,
+          marks,
+          watchSymbols,
+          takerFeeRate: paperTakerRate,
+          isTest: isExchangeTestnet,
+          legs: symbolLegs as unknown as Map<string, YieldTrendLeg>,
+          state: yieldTrendState,
+          insertTrade,
+          insertBalance,
+          upsertStatus: upsertBotStatus,
+        });
+        cashBalance = yieldTrendState.cashBalance;
+        if (nowMs - lastWaitStatusLogAt >= WAIT_STATUS_LOG_MS) {
+          lastWaitStatusLogAt = nowMs;
+          for (const line of lines) console.log(line);
         }
         return;
       }

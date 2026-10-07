@@ -100,6 +100,7 @@ WantedBy=multi-user.target
 
 | 変数 | 説明 |
 |------|------|
+| `BOT_STRATEGY` | 未設定または `yield_trend` で、日足終値が EMA200 を上回る SOL/ETH だけを資産の 45% ずつ保有し、余った現金に年 7% をペーパー積算する。`swing` で従来の時間足スイングに戻す。 |
 | `BOT_TICK_INTERVAL_MS` | メインループ間隔（既定 60000）。15m/1h スイング向け。15s〜120s にクランプ。 |
 | `BOT_OHLCV_TIMEFRAME` | `15m` / `30m` / `1h` / `4h`（既定 `15m`）。EMA20/50 + スイング SL + RR。 |
 | `BOT_BREAK_EVEN_UNREALIZED_FRAC` | 含み益がこの割合以上で SL を建値＋往復手数料へ（例 `0.025`。`0` で無効）。 |
