@@ -24,10 +24,6 @@ import {
   type TradingPairKey,
   DEFAULT_TRADING_PAIR_KEY,
 } from "../src/lib/trading-pairs";
-import EquityChartClient, {
-  type ChartRange,
-  type EquityChartPoint,
-} from "./equity-chart-client";
 import WhaleMovesClient from "./whale-moves-client";
 import BtcOnchainCexClient from "./btc-onchain-cex-client";
 import { INITIAL_BALANCE_USD } from "../src/lib/constants";
@@ -184,119 +180,6 @@ function normalizeLatestBalance(row: unknown): BalanceRow | null {
   return { balance, executedat };
 }
 
-function normalizeBalanceHistory(rows: unknown): BalanceRow[] {
-  if (!Array.isArray(rows)) return [];
-  const out: BalanceRow[] = [];
-  for (const row of rows) {
-    const base = normalizeLatestBalance(row);
-    if (!base) continue;
-    if (!row || typeof row !== "object") continue;
-    const o = row as Record<string, unknown>;
-    const idNum = typeof o.id === "number" ? o.id : Number(o.id);
-    if (Number.isFinite(idNum))
-      out.push({ id: idNum, balance: base.balance, executedat: base.executedat });
-    else out.push({ balance: base.balance, executedat: base.executedat });
-  }
-  return out;
-}
-
-/** 各 balances 時点の建玉を trades から復元し、建値評価の総資産パスを作る（過去価格 API 不要） */
-function buildEquityPathFromLedger(
-  balanceHistory: BalanceRow[],
-  trades: TradeRow[],
-  live?: { cash: number; equity: number; positionValue: number; atIso: string }
-): EquityChartPoint[] {
-  const chronologicalTrades = [...trades].sort((a, b) => {
-    const ta = new Date(a.executedat).getTime();
-    const tb = new Date(b.executedat).getTime();
-    if (ta !== tb) return ta - tb;
-    return Number(a.id ?? 0) - Number(b.id ?? 0);
-  });
-
-  const positions = new Map<string, { qty: number; entry: number }>();
-  let tradeIdx = 0;
-
-  const applyTrade = (trade: TradeRow) => {
-    const side = String(trade.side).toUpperCase();
-    const q = tradeQuantity(trade);
-    if (side === "BUY") {
-      positions.set(trade.symbol, { qty: q, entry: trade.price });
-    } else if (side === "SHORT") {
-      positions.set(trade.symbol, { qty: -q, entry: trade.price });
-    } else if (side === "SELL" || side === "COVER") {
-      positions.delete(trade.symbol);
-    }
-  };
-
-  const bookPositionValue = (): number => {
-    let v = 0;
-    for (const p of positions.values()) {
-      v += p.qty * p.entry;
-    }
-    return roundUsd2(v);
-  };
-
-  const points: EquityChartPoint[] = [];
-  for (const row of balanceHistory) {
-    const t = new Date(row.executedat).getTime();
-    if (!Number.isFinite(t)) continue;
-    while (tradeIdx < chronologicalTrades.length) {
-      const tr = chronologicalTrades[tradeIdx]!;
-      const tt = new Date(tr.executedat).getTime();
-      if (!Number.isFinite(tt) || tt > t) break;
-      applyTrade(tr);
-      tradeIdx += 1;
-    }
-    const cash = roundUsd2(row.balance);
-    const positionValue = bookPositionValue();
-    const equity = roundUsd2(cash + positionValue);
-    points.push({
-      equity,
-      cash,
-      positionValue,
-      executedAt: row.executedat,
-      timeLabel: formatBangkokDateTime(new Date(row.executedat)),
-    });
-  }
-
-  if (live) {
-    const liveAt = live.atIso;
-    const last = points[points.length - 1];
-    if (!last || last.executedAt !== liveAt) {
-      points.push({
-        equity: roundUsd2(live.equity),
-        cash: roundUsd2(live.cash),
-        positionValue: roundUsd2(live.positionValue),
-        executedAt: liveAt,
-        timeLabel: formatBangkokDateTime(new Date(liveAt)),
-      });
-    } else {
-      last.equity = roundUsd2(live.equity);
-      last.cash = roundUsd2(live.cash);
-      last.positionValue = roundUsd2(live.positionValue);
-    }
-  }
-
-  return points;
-}
-
-function filterEquityByRange(
-  points: EquityChartPoint[],
-  range: ChartRange,
-  nowMs: number
-): EquityChartPoint[] {
-  const lookbackMs =
-    range === "15m" ? 15 * 60_000 : range === "1h" ? 60 * 60_000 : 24 * 60 * 60_000;
-  const since = nowMs - lookbackMs;
-  const filtered = points.filter((p) => {
-    const t = new Date(p.executedAt).getTime();
-    return Number.isFinite(t) && t >= since;
-  });
-  if (filtered.length >= 2) return filtered;
-  // 点が足りないときは直近を可能な範囲で返す
-  return points.slice(-Math.max(2, Math.min(points.length, 24)));
-}
-
 function ChartDisabledSpeedMode() {
   return (
     <section className="rounded-2xl border border-amber-400/25 bg-amber-950/20 px-4 py-3 text-center backdrop-blur-xl">
@@ -324,8 +207,6 @@ export default function Home() {
   const [savingPair, setSavingPair] = useState(false);
   const [trades, setTrades] = useState<TradeRow[]>([]);
   const [latestBalance, setLatestBalance] = useState<BalanceRow | null>(null);
-  const [balanceHistory, setBalanceHistory] = useState<BalanceRow[]>([]);
-  const [chartRange, setChartRange] = useState<ChartRange>("1d");
   const [latestTrade, setLatestTrade] = useState<TradeRow | null>(null);
   /** ボットの待機理由スナップショット（bot_status 未作成なら null のまま） */
   const [botStatus, setBotStatus] = useState<BotStatusPayload | null>(null);
@@ -479,19 +360,10 @@ export default function Home() {
           latestTradeQuery = latestTradeQuery.gte("executedat", pnlBaselineIso);
         }
 
-        let balanceHistoryQuery = supabase
-          .from("balances")
-          .select("id, balance, executedat")
-          .order("executedat", { ascending: true });
-        if (pnlBaselineIso) {
-          balanceHistoryQuery = balanceHistoryQuery.gte("executedat", pnlBaselineIso);
-        }
-
         const sig = dashboardFetchSignal();
         const [
           { data: tradesData, error: tradesError },
           { data: balanceData, error: balancesError },
-          { data: balanceHistoryData, error: balanceHistoryError },
           { data: latestTradeData, error: latestTradeError },
           { data: botStatusData, error: botStatusError },
         ] = await Promise.all([
@@ -504,7 +376,6 @@ export default function Home() {
             .limit(1)
             .abortSignal(sig)
             .maybeSingle(),
-          balanceHistoryQuery.abortSignal(sig),
           latestTradeQuery.abortSignal(sig).maybeSingle(),
           supabase
             .from("bot_status")
@@ -516,7 +387,6 @@ export default function Home() {
 
         if (tradesError) throw new Error(tradesError.message);
         if (balancesError) throw new Error(balancesError.message);
-        if (balanceHistoryError) throw new Error(balanceHistoryError.message);
         if (latestTradeError) throw new Error(latestTradeError.message);
 
         const pair = settingsData?.active_pair;
@@ -541,7 +411,6 @@ export default function Home() {
           });
           setTrades((tradesData ?? []) as TradeRow[]);
           setLatestBalance(normalizeLatestBalance(balanceData) ?? null);
-          setBalanceHistory(normalizeBalanceHistory(balanceHistoryData));
           setLatestTrade((latestTradeData ?? null) as TradeRow | null);
           /**
            * bot_status はダッシュボードの補助情報。マイグレーション未適用でも
@@ -871,25 +740,6 @@ export default function Home() {
       perSymbolStats,
     };
   }, [trades, markPrices, activePairSymbol, latestTrade, latestBalance, closingSettlement]);
-
-  const equityChartData = useMemo(() => {
-    const nowMs = Date.now();
-    const full = buildEquityPathFromLedger(balanceHistory, trades, {
-      cash: metrics.cash,
-      equity: metrics.totalAsset,
-      positionValue: metrics.holdingsMarketValue,
-      atIso: new Date(nowMs).toISOString(),
-    });
-    const ranged = filterEquityByRange(full, chartRange, nowMs);
-    return ranged.map((p) => {
-      const d = new Date(p.executedAt);
-      const timeLabel =
-        chartRange === "1d"
-          ? formatBangkokDateTime(d)
-          : formatBangkokTimeOnly(d);
-      return { ...p, timeLabel };
-    });
-  }, [balanceHistory, trades, metrics.cash, metrics.totalAsset, metrics.holdingsMarketValue, chartRange]);
 
   const activePairTrades = useMemo(
     () =>
@@ -1265,13 +1115,6 @@ export default function Home() {
         </section>
 
         <ChartDisabledSpeedMode />
-
-        <EquityChartClient
-          chartData={equityChartData}
-          chartRange={chartRange}
-          onChartRangeChange={setChartRange}
-          formatUsd={formatUsdOnly}
-        />
 
         <WhaleMovesClient
           formatPrice={(value) => formatSpotUnitPrice(value, currency, usdJpyRate)}
