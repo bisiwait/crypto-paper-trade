@@ -29,7 +29,6 @@ import EquityChartClient, {
   type EquityChartPoint,
 } from "./equity-chart-client";
 import WhaleMovesClient from "./whale-moves-client";
-import EthOnchainWhalesClient from "./eth-onchain-whales-client";
 import BtcOnchainCexClient from "./btc-onchain-cex-client";
 import { INITIAL_BALANCE_USD } from "../src/lib/constants";
 import {
@@ -1277,8 +1276,6 @@ export default function Home() {
         <WhaleMovesClient
           formatPrice={(value) => formatSpotUnitPrice(value, currency, usdJpyRate)}
         />
-
-        <EthOnchainWhalesClient />
 
         <BtcOnchainCexClient />
 
