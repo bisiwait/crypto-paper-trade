@@ -1,6 +1,15 @@
 import type { Exchange } from "ccxt";
 import { withCcxtRateLimitRetries } from "../../lib/ccxt-fetch-retry";
 import type { BotBlockReason, BotStatusSymbol } from "../../lib/bot-status";
+import { parseBotStatusRow } from "../../lib/bot-status";
+import { INITIAL_BALANCE_USD } from "../../lib/constants";
+import {
+  DELTA_BOOK_EVENT_CAP,
+  DELTA_BOOK_SYMBOL,
+  parseDeltaBookSnapshot,
+  type DeltaBookEvent,
+  type DeltaBookSnapshot,
+} from "../../lib/delta-book";
 import { TRADING_PAIRS } from "../../lib/trading-pairs";
 import { formatSpotUsd } from "../../lib/format-spot-usd";
 import { isSupabaseConfigured, supabase } from "../../lib/supabase";
@@ -58,6 +67,8 @@ export type DeltaNeutralState = {
   hydrated: boolean;
   hedges: Map<string, DeltaHedge>;
   fundingCache: Map<string, { at: number; rate: number | null }>;
+  /** 別ペーパーの直近記録。日足の balances には残さない */
+  events: DeltaBookEvent[];
 };
 
 export type DeltaNeutralIo = {
@@ -69,6 +80,11 @@ export type DeltaNeutralIo = {
   isTest: boolean;
   legs: Map<string, DeltaNeutralLeg>;
   state: DeltaNeutralState;
+  /**
+   * true のとき日足の建玉・現金には触らない。
+   * 記録は bot_status の DELTA_BOOK だけに残す。
+   */
+  isolated?: boolean;
   insertTrade: (row: {
     side: TradeSide;
     symbol: string;
@@ -112,6 +128,14 @@ function emptyHedge(): DeltaHedge {
   return { active: false, entryPrice: 0, qty: 0, lastFundingAtMs: 0, accruedFundingUsd: 0 };
 }
 
+function remember(io: DeltaNeutralIo, event: DeltaBookEvent): void {
+  if (!io.isolated) return;
+  io.state.events.push(event);
+  if (io.state.events.length > DELTA_BOOK_EVENT_CAP) {
+    io.state.events.splice(0, io.state.events.length - DELTA_BOOK_EVENT_CAP);
+  }
+}
+
 /**
  * 現物ロングと先物ショートを同数量で持つ。
  * 価格の損益は両脚で相殺し、現金に残るのはファンディングと手数料だけ。
@@ -123,21 +147,27 @@ export async function runDeltaNeutralTick(io: DeltaNeutralIo): Promise<string[]>
   const nextIso = () => new Date(ts++).toISOString();
 
   if (!io.state.hydrated) {
-    const ok = await hydrateHedges(io);
-    if (!ok) {
-      lines.push("[DELTA NEUTRAL] 既存建玉の復元に失敗したため、新規は見送ります");
-      await publishStatus(io, new Map(), lines);
-      return lines;
+    if (io.isolated) {
+      await hydrateIsolated(io);
+    } else {
+      const ok = await hydrateHedges(io);
+      if (!ok) {
+        lines.push("[DELTA NEUTRAL] 既存建玉の復元に失敗したため、新規は見送ります");
+        await publishStatus(io, new Map(), lines);
+        return lines;
+      }
     }
   }
 
-  for (const sym of io.watchSymbols) {
-    const px = io.marks[sym];
-    if (!(px > 0)) continue;
-    const hedge = io.state.hedges.get(sym) ?? emptyHedge();
-    if (hedge.active) continue;
-    const orphan = await closeOrphan(io, sym, px, nextIso);
-    if (orphan) lines.push(orphan);
+  if (!io.isolated) {
+    for (const sym of io.watchSymbols) {
+      const px = io.marks[sym];
+      if (!(px > 0)) continue;
+      const hedge = io.state.hedges.get(sym) ?? emptyHedge();
+      if (hedge.active) continue;
+      const orphan = await closeOrphan(io, sym, px, nextIso);
+      if (orphan) lines.push(orphan);
+    }
   }
 
   const rates = new Map<string, number | null>();
@@ -245,6 +275,13 @@ async function accrueFunding(
     paid += interest;
     guard += 1;
     const executedAt = nextIso();
+    remember(io, {
+      at: executedAt,
+      symbol: sym,
+      reason: "FUNDING_FEE_RECEIVED",
+      amount: interest,
+      cash: io.state.cashBalance,
+    });
     await io.insertBalance({
       balance: io.state.cashBalance,
       reason: "FUNDING_FEE_RECEIVED",
@@ -323,6 +360,13 @@ async function openHedge(
     return null;
   }
   io.state.cashBalance -= required;
+  remember(io, {
+    at: shortAt,
+    symbol: sym,
+    reason: "HEDGE_OPENED",
+    amount: 0,
+    cash: io.state.cashBalance,
+  });
   await io.insertBalance({
     balance: io.state.cashBalance,
     reason: "HEDGE_OPENED",
@@ -396,6 +440,13 @@ async function closeHedge(
   });
   if (!coverOk) return false;
   io.state.cashBalance += entry * qty - spotFee - shortFee;
+  remember(io, {
+    at: sellAt,
+    symbol: sym,
+    reason,
+    amount: 0,
+    cash: io.state.cashBalance,
+  });
   await io.insertBalance({
     balance: io.state.cashBalance,
     reason,
@@ -459,6 +510,48 @@ async function closeOrphan(
   leg.positionQty = 1;
   leg.lastClosedAtMs = io.nowMs;
   return `[SELL_STRATEGY_SWITCH] ${sym} ${long ? "現物" : "ショート"}を閉じました 残高=$${io.state.cashBalance.toFixed(2)}`;
+}
+
+async function hydrateIsolated(io: DeltaNeutralIo): Promise<void> {
+  io.state.hydrated = true;
+  if (!isSupabaseConfigured || !supabase) return;
+  const { data, error } = await supabase
+    .from("bot_status")
+    .select("symbols")
+    .eq("id", 1)
+    .maybeSingle();
+  if (error) {
+    console.warn(
+      `[DELTA NEUTRAL] 別ペーパーの復元に失敗したため、現金 $${INITIAL_BALANCE_USD.toFixed(0)} から始めます: ${error.message}`
+    );
+    return;
+  }
+  const parsed = parseBotStatusRow({ symbols: data?.symbols });
+  const detail = parsed?.symbols.find((s) => s.symbol === DELTA_BOOK_SYMBOL)?.detail;
+  const snap = parseDeltaBookSnapshot(detail);
+  if (!snap) return;
+  io.state.cashBalance = snap.cash;
+  io.state.events = snap.events.slice(-DELTA_BOOK_EVENT_CAP);
+  for (const sym of DELTA_NEUTRAL_SYMBOLS) {
+    const held = snap.hedges.find((h) => h.symbol === sym);
+    if (!held) {
+      io.state.hedges.set(sym, emptyHedge());
+      continue;
+    }
+    io.state.hedges.set(sym, {
+      active: true,
+      entryPrice: held.entryPrice,
+      qty: held.qty,
+      lastFundingAtMs: held.lastFundingAtMs > 0 ? held.lastFundingAtMs : io.nowMs,
+      accruedFundingUsd: held.accruedFundingUsd,
+    });
+    const leg = io.legs.get(sym);
+    if (leg) {
+      leg.positionType = "LONG";
+      leg.entryPrice = held.entryPrice;
+      leg.positionQty = held.qty;
+    }
+  }
 }
 
 async function hydrateHedges(io: DeltaNeutralIo): Promise<boolean> {
@@ -528,11 +621,95 @@ async function hydrateHedges(io: DeltaNeutralIo): Promise<boolean> {
   return true;
 }
 
+async function persistIsolatedBook(
+  io: DeltaNeutralIo,
+  rates: Map<string, number | null>,
+  lines: string[]
+): Promise<void> {
+  const hedges = [...io.state.hedges.entries()].flatMap(([symbol, hedge]) =>
+    hedge.active
+      ? [
+          {
+            symbol,
+            entryPrice: hedge.entryPrice,
+            qty: hedge.qty,
+            lastFundingAtMs: hedge.lastFundingAtMs,
+            accruedFundingUsd: hedge.accruedFundingUsd,
+          },
+        ]
+      : []
+  );
+  const quotes = DELTA_NEUTRAL_SYMBOLS.map((sym) => {
+    const rate = rates.get(sym);
+    const known = rate !== null && rate !== undefined;
+    return {
+      symbol: sym,
+      eightHourRate: known ? rate : null,
+      apr: known ? fundingApr(rate) : null,
+      hedged: io.state.hedges.get(sym)?.active === true,
+    };
+  });
+  const snapshot: DeltaBookSnapshot = {
+    cash: io.state.cashBalance,
+    equity: hedgeEquity(io),
+    updatedAt: new Date(io.nowMs).toISOString(),
+    hedges,
+    quotes,
+    events: io.state.events.slice(-DELTA_BOOK_EVENT_CAP),
+  };
+  const held = quotes
+    .map((q) => {
+      const apr = q.apr === null ? "FR待ち" : `年利${(q.apr * 100).toFixed(1)}%`;
+      return `${q.symbol} ${q.hedged ? "両建て" : "現金"}/${apr}`;
+    })
+    .join(" · ");
+  lines.push(
+    `[DELTA NEUTRAL] 別ペーパー 現金=$${io.state.cashBalance.toFixed(2)} 評価≈$${snapshot.equity.toFixed(2)} ${held}`
+  );
+  if (!isSupabaseConfigured || !supabase) return;
+
+  const { data, error } = await supabase
+    .from("bot_status")
+    .select("symbols, global_block")
+    .eq("id", 1)
+    .maybeSingle();
+  if (error) {
+    console.warn(`[DELTA NEUTRAL] 別ペーパーの保存に失敗: ${error.message}`);
+    return;
+  }
+  const parsed = parseBotStatusRow({ symbols: data?.symbols });
+  const rest = (parsed?.symbols ?? []).filter((s) => s.symbol !== DELTA_BOOK_SYMBOL);
+  const bookRow: BotStatusSymbol = {
+    symbol: DELTA_BOOK_SYMBOL,
+    position: hedges.length > 0 ? "LONG" : null,
+    perfectLong: false,
+    perfectShort: false,
+    blocks: [],
+    detail: JSON.stringify(snapshot),
+  };
+  const { error: writeError } = await supabase.from("bot_status").upsert(
+    {
+      id: 1,
+      symbols: [...rest, bookRow],
+      global_block: typeof data?.global_block === "string" ? data.global_block : null,
+      updatedat: new Date().toISOString(),
+    },
+    { onConflict: "id" }
+  );
+  if (writeError) {
+    console.warn(`[DELTA NEUTRAL] 別ペーパーの保存に失敗: ${writeError.message}`);
+  }
+}
+
 async function publishStatus(
   io: DeltaNeutralIo,
   rates: Map<string, number | null>,
   lines: string[]
 ): Promise<void> {
+  if (io.isolated) {
+    await persistIsolatedBook(io, rates, lines);
+    return;
+  }
   const statusSymbols: BotStatusSymbol[] = [];
   for (const sym of io.watchSymbols) {
     const hedge = io.state.hedges.get(sym);

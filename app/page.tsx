@@ -27,6 +27,7 @@ import {
 import WhaleMovesClient from "./whale-moves-client";
 import BtcOnchainCexClient from "./btc-onchain-cex-client";
 import { INITIAL_BALANCE_USD } from "../src/lib/constants";
+import { DELTA_BOOK_SYMBOL, parseDeltaBookSnapshot } from "../src/lib/delta-book";
 import {
   botBlockReasonLabel,
   parseBotStatusRow,
@@ -76,6 +77,14 @@ const DASHBOARD_FEE_EXCHANGE_ID = clientMarketExchangeId();
 const DASHBOARD_MARKET_LABEL = DASHBOARD_FEE_EXCHANGE_ID.toUpperCase();
 const DASHBOARD_TAKER_FEE_PCT = getPaperTakerFeeRate(DASHBOARD_FEE_EXCHANGE_ID) * 100;
 const DASHBOARD_FEE_HINT = `${DASHBOARD_MARKET_LABEL} 現物 Taker ${DASHBOARD_TAKER_FEE_PCT.toFixed(2)}%`;
+
+function deltaEventLabel(reason: string): string {
+  if (reason === "FUNDING_FEE_RECEIVED") return "ファンディング受取";
+  if (reason === "HEDGE_OPENED") return "両建て開始";
+  if (reason === "SAFETY_CLOSE_PRICE_SPIKE") return "価格が建値から30%上がったためクローズ";
+  if (reason === "FUNDING_APR_EXIT") return "年利が8%を下回ったためクローズ";
+  return reason;
+}
 
 type TradeRow = TradeSettlementRow;
 
@@ -826,6 +835,11 @@ export default function Home() {
     [botStatus]
   );
 
+  const deltaBook = useMemo(() => {
+    const row = botStatus?.symbols.find((s) => s.symbol === DELTA_BOOK_SYMBOL);
+    return parseDeltaBookSnapshot(row?.detail);
+  }, [botStatus]);
+
   const netProfitColorClass =
     lifetimeNetPnlUsd > 0
       ? "text-green-500"
@@ -1099,7 +1113,7 @@ export default function Home() {
                 {botStatus !== null && botStatus.symbols.length > 0 ? (
                   <ul className="mt-2 space-y-1 text-[11px] text-fuchsia-100/85">
                     {botStatus.symbols
-                      .filter((s) => s.position === null)
+                      .filter((s) => s.position === null && s.symbol !== DELTA_BOOK_SYMBOL)
                       .map((s) => (
                         <li key={s.symbol}>
                           <span className="font-medium text-fuchsia-100">
@@ -1124,6 +1138,93 @@ export default function Home() {
               </div>
             )}
           </article>
+        </section>
+
+        <section className="rounded-2xl border border-teal-400/30 bg-teal-500/10 p-5 shadow-lg shadow-teal-500/10">
+          <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <h3 className="text-base font-semibold text-teal-50">
+                デルタニュートラル（別ペーパー）
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-teal-100/80">
+                上の総資産とは別の {formatUsdOnly(INITIAL_BALANCE_USD)} です。BTC / ETH / SOL
+                のファンディング年利が 8% 以上のときだけ、現物買いと先物ショートを同数量で持ちます。
+                実注文は出していません。
+              </p>
+            </div>
+            {deltaBook?.updatedAt ? (
+              <p className="text-[11px] text-teal-200/70 sm:shrink-0">
+                更新: {formatBangkokTimeOnly(deltaBook.updatedAt)}（{DASHBOARD_TIME_ZONE_SHORT_LABEL}）
+              </p>
+            ) : null}
+          </div>
+          {deltaBook === null ? (
+            <p className="mt-4 text-sm text-teal-50/90">
+              ボットの次の更新から、現金残高と各銘柄の年利がここに出ます。年利が 8%
+              未満のあいだは建玉を持ちません。
+            </p>
+          ) : (
+            <>
+              <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                <div>
+                  <p className="text-[11px] text-teal-200/80">現金</p>
+                  <p className="text-2xl font-bold text-teal-50">{formatUsdOnly(deltaBook.cash)}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-teal-200/80">評価（現金＋建値の現物）</p>
+                  <p className="text-2xl font-bold text-teal-50">{formatUsdOnly(deltaBook.equity)}</p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-teal-200/80">初期資金との差</p>
+                  <p
+                    className={`text-2xl font-bold ${
+                      deltaBook.equity - INITIAL_BALANCE_USD >= 0
+                        ? "text-emerald-300"
+                        : "text-rose-300"
+                    }`}
+                  >
+                    {formatUsdOnly(deltaBook.equity - INITIAL_BALANCE_USD)}
+                  </p>
+                </div>
+              </div>
+              <ul className="mt-4 space-y-1 text-xs text-teal-50/90">
+                {deltaBook.quotes.map((q) => (
+                  <li key={q.symbol}>
+                    <span className="font-medium">{shortSymbol(q.symbol)}</span>{" "}
+                    {q.apr === null || q.eightHourRate === null
+                      ? "ファンディング取得待ち"
+                      : `8時間 ${(q.eightHourRate * 100).toFixed(4)}% / 年利 ${(q.apr * 100).toFixed(2)}%`}
+                    {" · "}
+                    {q.hedged ? "両建て中" : q.apr !== null && q.apr >= 0.08 ? "条件達成" : "見送り"}
+                  </li>
+                ))}
+              </ul>
+              {deltaBook.hedges.length > 0 ? (
+                <ul className="mt-3 space-y-1 text-[11px] text-teal-100/80">
+                  {deltaBook.hedges.map((h) => (
+                    <li key={h.symbol}>
+                      {shortSymbol(h.symbol)} 数量 {h.qty} / 建値 {formatUsdOnly(h.entryPrice)} /
+                      受取累計 {formatUsdOnly(h.accruedFundingUsd)}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-3 text-[11px] text-teal-100/70">
+                  いまは現金のままです。年利が 8% を超えた銘柄だけ両建てにします。
+                </p>
+              )}
+              {deltaBook.events.length > 0 ? (
+                <ul className="mt-3 space-y-1 text-[11px] text-teal-100/75">
+                  {[...deltaBook.events].reverse().slice(0, 8).map((ev, i) => (
+                    <li key={`${ev.at}-${i}`}>
+                      {formatBangkokTimeOnly(ev.at)} {shortSymbol(ev.symbol)} {deltaEventLabel(ev.reason)}
+                      {ev.amount !== 0 ? ` ${formatUsdOnly(ev.amount)}` : ""} / 現金 {formatUsdOnly(ev.cash)}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </>
+          )}
         </section>
 
         <ChartDisabledSpeedMode />

@@ -4,7 +4,10 @@
  * ボット（`src/bot/engine.ts`）が Supabase の `bot_status`（単一行）へ upsert し、
  * ダッシュボード（`app/page.tsx`）が既存のポーリングで読む。
  * 履歴は持たないため行数は増えない。
+ * `DELTA_BOOK` は日足口座とは別のペーパー両建てのスナップショットで、見送り理由の集計からは外す。
  */
+
+import { DELTA_BOOK_SYMBOL } from "./delta-book";
 
 /** 銘柄ごとの状態。理由コードは表示ラベルと分離して保存する */
 export type BotStatusSymbol = {
@@ -18,6 +21,8 @@ export type BotStatusSymbol = {
   blocks: BotBlockReason[];
   /** クールダウン残り ms（クールダウン中のみ） */
   cooldownRemainingMs?: number;
+  /** 別ペーパー両建ての JSON。日足の銘柄行では空 */
+  detail?: string;
 };
 
 export type BotStatusPayload = {
@@ -82,7 +87,9 @@ export function summarizeNoPositionReason(status: BotStatusPayload | null): stri
   if (status.globalBlock !== null && status.globalBlock !== "") {
     return status.globalBlock;
   }
-  const waiting = status.symbols.filter((s) => s.position === null);
+  const waiting = status.symbols.filter(
+    (s) => s.position === null && s.symbol !== DELTA_BOOK_SYMBOL
+  );
   if (waiting.length === 0) return null;
 
   /** 同じ理由の銘柄数を数え、最多の理由を代表として選ぶ */
@@ -145,6 +152,7 @@ export function parseBotStatusRow(row: {
         typeof o.cooldownRemainingMs === "number" && o.cooldownRemainingMs > 0
           ? o.cooldownRemainingMs
           : undefined,
+      detail: typeof o.detail === "string" && o.detail.length > 0 ? o.detail : undefined,
     });
   }
 
