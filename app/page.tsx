@@ -575,10 +575,17 @@ export default function Home() {
     let cashReplayed = INITIAL_BALANCE_USD;
     let cumulativeNetPnl = 0;
     let totalFees = 0;
-    const positions = new Map<string, { quantity: number; entryPrice: number | null }>();
+    const positions = new Map<
+      string,
+      { quantity: number; entryPrice: number | null; hedged: boolean }
+    >();
 
     for (const trade of chronological) {
-      const current = positions.get(trade.symbol) ?? { quantity: 0, entryPrice: null };
+      const current = positions.get(trade.symbol) ?? {
+        quantity: 0,
+        entryPrice: null,
+        hedged: false,
+      };
       const fee = legFeeUsd(trade, DASHBOARD_FEE_EXCHANGE_ID);
       const q = tradeQuantity(trade);
       totalFees += fee;
@@ -594,22 +601,24 @@ export default function Home() {
           current.entryPrice = trade.price;
         }
       } else if (side === "SHORT") {
-        cashReplayed += trade.price * q - fee;
-        if (current.quantity > 0) {
-          current.quantity = 0;
-          current.entryPrice = null;
+        if (current.quantity > 0 && current.entryPrice !== null) {
+          current.hedged = true;
         } else {
+          cashReplayed += trade.price * q - fee;
           current.quantity = -q;
           current.entryPrice = trade.price;
+          current.hedged = false;
         }
       } else if (side === "SELL") {
         cashReplayed += trade.price * q - fee;
         current.quantity = 0;
         current.entryPrice = null;
+        current.hedged = false;
       } else if (side === "COVER") {
         cashReplayed -= trade.price * q + fee;
         current.quantity = 0;
         current.entryPrice = null;
+        current.hedged = false;
       }
       positions.set(trade.symbol, current);
 
@@ -632,13 +641,16 @@ export default function Home() {
         const safeMarkPrice = markPrice ?? position.entryPrice ?? 0;
         const quantity = position.quantity;
         const entryPrice = position.entryPrice as number;
-        const marketValue = quantity * safeMarkPrice;
-        const floatingPnl =
-          quantity > 0
+        const hedged = position.hedged;
+        const marketValue = hedged ? quantity * entryPrice : quantity * safeMarkPrice;
+        const floatingPnl = hedged
+          ? 0
+          : quantity > 0
             ? (safeMarkPrice - entryPrice) * quantity
             : (entryPrice - safeMarkPrice) * Math.abs(quantity);
-        const floatingPnlPercent =
-          entryPrice > 0
+        const floatingPnlPercent = hedged
+          ? 0
+          : entryPrice > 0
             ? (quantity > 0
                 ? (safeMarkPrice - entryPrice) / entryPrice
                 : (entryPrice - safeMarkPrice) / entryPrice) * 100

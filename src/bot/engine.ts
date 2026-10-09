@@ -33,6 +33,13 @@ import {
   type YieldTrendLeg,
   type YieldTrendState,
 } from "./yield-trend";
+import {
+  DELTA_NEUTRAL_SYMBOLS,
+  MIN_APR_THRESHOLD,
+  runDeltaNeutralTick,
+  type DeltaNeutralLeg,
+  type DeltaNeutralState,
+} from "./strategies/delta-neutral";
 import type { BotBlockReason, BotStatusSymbol } from "../lib/bot-status";
 import {
   ethCexInflowGuardConfigLabel,
@@ -247,10 +254,15 @@ const TICKER_MAX_RETRIES = Math.min(
 );
 const PAPER_TRADE_ONLY = (process.env.PAPER_TRADE_ONLY ?? "true").toLowerCase() === "true";
 /**
- * 既定は日足 EMA200 のトレンド保有 + 現金の年7%。
- * `BOT_STRATEGY=swing` のときだけ、従来の 1 時間足スイングに戻す。
+ * 未指定と `yield_trend` は日足 EMA200。
+ * `swing` は従来の時間足。`delta_neutral` はファンディングの両建て。
  */
-const USE_YIELD_TREND = (process.env.BOT_STRATEGY ?? "yield_trend").trim().toLowerCase() !== "swing";
+const BOT_STRATEGY_MODE = (() => {
+  const raw = (process.env.BOT_STRATEGY ?? "yield_trend").trim().toLowerCase();
+  if (raw === "swing") return "swing" as const;
+  if (raw === "delta_neutral") return "delta_neutral" as const;
+  return "yield_trend" as const;
+})();
 
 /** 1 トレードあたりの最大許容グロス損（USD）。軍資金の 1% 固定 → 成行の強制損切り閾値 */
 const MAX_GROSS_LOSS_USD_PER_TRADE = INITIAL_BALANCE_USD * 0.01;
@@ -1244,9 +1256,11 @@ export function startBot() {
     `[BOT ENTRY] watch=${parseWatchSymbolsFromEnv().join(",")} tradable=${Array.from(BOT_TRADABLE_SYMBOLS).join(",")} tickMs=${INTERVAL_MS} OHLCV=${BOT_OHLCV_TIMEFRAME} pollMs=${BOT_OHLCV_POLL_MS} EMA=${EMA_FAST}/${EMA_SLOW}/trend${EMA_TREND_FILTER} minBars=${MIN_CLOSED_BARS} ohlcvLimit=${OHLCV_BAR_LIMIT} スイング参照=${SWING_LOOKBACK_BARS}本 RR=1:${RR_REWARD_MULT} BE=${(BREAK_EVEN_UNREALIZED_FRAC * 100).toFixed(2)}% ADX≥${MIN_ADX} RSI-L=${RSI_LONG_MIN}-${RSI_LONG_MAX} RSI-S=${RSI_SHORT_MIN}-${RSI_SHORT_MAX} score≥${MIN_ENTRY_SCORE} EMA20乖離≤${(MAX_EMA20_STRETCH_FRAC * 100).toFixed(2)}% シグナル鮮度≤${MAX_SIGNAL_AGE_BARS}本 ショート=${ALLOW_SHORTS ? "許可" : "停止"} ${ethCexInflowGuardConfigLabel()} ${btcCexInflowGuardConfigLabel()} maxGrossLoss=$${MAX_GROSS_LOSS_USD_PER_TRADE.toFixed(2)}/trade riskEnv=${(BOT_RISK_PER_TRADE * 100).toFixed(2)}%→実効${(effectiveRiskFraction * 100).toFixed(2)}% 1トレード≤${(BOT_MAX_RISK_PER_TRADE_CAP * 100).toFixed(0)}% 同時≤${BOT_MAX_CONCURRENT_POSITIONS}銘柄 合計名目≤${(BOT_MAX_PORTFOLIO_NOTIONAL_FRACTION * 100).toFixed(0)}% クールダウンMs=${TRADE_COOLDOWN_MS}（銘柄別） circuit=${CIRCUIT_LOSS_STREAK > 0 ? `${CIRCUIT_LOSS_STREAK}連敗で当日UTC新規停止` : "off"} waitLogMs=${WAIT_STATUS_LOG_MS} verbose=${BOT_VERBOSE_LOGS} logFile=${process.env.BOT_LOG_FILE?.trim() || "off"} initAttempts≤${BOT_INIT_MAX_ATTEMPTS} tickFailExit≤${BOT_UNSINKABLE_MAX_TICK_FAILURES} processFatalExit≤${BOT_UNSINKABLE_MAX_PROCESS_FATALS}`
   );
   console.log(
-    USE_YIELD_TREND
-      ? `[BOT STRATEGY] yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%を複利積算。${YIELD_TREND_SYMBOLS.join(",")} は日足終値が EMA200 を上回っているときだけ資産の ${(YIELD_TREND_WEIGHT * 100).toFixed(0)}% をロングし、下回ったら手仕舞う。1時間足スイングの新規は停止。BOT_STRATEGY=swing で旧ルール`
-      : "[BOT STRATEGY] swing: 従来の時間足スイング。現金の年7%積算は行わない"
+    BOT_STRATEGY_MODE === "delta_neutral"
+      ? `[BOT STRATEGY] delta_neutral: ${DELTA_NEUTRAL_SYMBOLS.join(",")} のファンディング年利が ${(MIN_APR_THRESHOLD * 100).toFixed(0)}% 以上のときだけ現物買いと先物ショートを同数量で持つ。ZEC は対象外。実注文は出さない`
+      : BOT_STRATEGY_MODE === "swing"
+        ? "[BOT STRATEGY] swing: 従来の時間足スイング。現金の年7%積算は行わない"
+        : `[BOT STRATEGY] yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%を複利積算。${YIELD_TREND_SYMBOLS.join(",")} は日足終値が EMA200 を上回っているときだけ資産の ${(YIELD_TREND_WEIGHT * 100).toFixed(0)}% をロングし、下回ったら手仕舞う。1時間足スイングの新規は停止。BOT_STRATEGY=swing で旧ルール、BOT_STRATEGY=delta_neutral で両建て`
   );
   const legFee = (price: number, amount: number = DEFAULT_POSITION_QTY) =>
     paperTakerLegFeeUsd(paperFeeExchangeId, price, amount);
@@ -1259,6 +1273,12 @@ export function startBot() {
     pendingYieldUsd: 0,
     lastYieldPersistAtMs: 0,
     dailyCache: new Map(),
+  };
+  const deltaNeutralState: DeltaNeutralState = {
+    cashBalance: INITIAL_BALANCE_USD,
+    hydrated: false,
+    hedges: new Map(),
+    fundingCache: new Map(),
   };
   let tickInFlight = false;
   let lastWaitStatusLogAt = 0;
@@ -1351,7 +1371,30 @@ export function startBot() {
         return;
       }
 
-      if (USE_YIELD_TREND) {
+      if (BOT_STRATEGY_MODE === "delta_neutral") {
+        deltaNeutralState.cashBalance = cashBalance;
+        const lines = await runDeltaNeutralTick({
+          exchange,
+          nowMs,
+          marks,
+          watchSymbols,
+          takerFeeRate: paperTakerRate,
+          isTest: isExchangeTestnet,
+          legs: symbolLegs as unknown as Map<string, DeltaNeutralLeg>,
+          state: deltaNeutralState,
+          insertTrade,
+          insertBalance,
+          upsertStatus: upsertBotStatus,
+        });
+        cashBalance = deltaNeutralState.cashBalance;
+        if (nowMs - lastWaitStatusLogAt >= WAIT_STATUS_LOG_MS) {
+          lastWaitStatusLogAt = nowMs;
+          for (const line of lines) console.log(line);
+        }
+        return;
+      }
+
+      if (BOT_STRATEGY_MODE === "yield_trend") {
         yieldTrendState.cashBalance = cashBalance;
         const lines = await runYieldTrendTick({
           exchange,
