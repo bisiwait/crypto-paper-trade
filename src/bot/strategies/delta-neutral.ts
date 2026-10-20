@@ -14,7 +14,7 @@ import { TRADING_PAIRS } from "../../lib/trading-pairs";
 import { formatSpotUsd } from "../../lib/format-spot-usd";
 import { isSupabaseConfigured, supabase } from "../../lib/supabase";
 
-/** 8時間ファンディングを年利にしたときの新規・継続の下限 */
+/** 新規両建ての下限。保有中の出口には使わない（往復手数料の繰り返しを避ける） */
 export const MIN_APR_THRESHOLD = 0.08;
 /** 建値からこの割合以上の上昇で、ショート側の強制決済を避けるため両建てを閉じる */
 export const MAX_DRAWDOWN_SHORT_PCT = 0.3;
@@ -22,8 +22,11 @@ export const FUNDING_INTERVAL_MS = 8 * 60 * 60 * 1000;
 /** 対象。ZEC は値動きが大きすぎるため入れない */
 export const DELTA_NEUTRAL_SYMBOLS = [TRADING_PAIRS.BTC, TRADING_PAIRS.ETH, TRADING_PAIRS.SOL] as const;
 const DELTA_NEUTRAL_SYMBOL_SET = new Set<string>(DELTA_NEUTRAL_SYMBOLS);
-/** 1銘柄に割り当てる資産割合。その半分が現物、半分が同数量の先物ショート */
-export const DELTA_NEUTRAL_SLEEVE = 1 / 3;
+/**
+ * 集中する1銘柄へ割り当てる割合。現物名目はその半分（資産の50%）。
+ * 以前の3銘柄×資産の1/6を、年利がいちばん高い1銘柄にまとめた大きさ。
+ */
+export const DELTA_NEUTRAL_SLEEVE = 1;
 
 const FUNDING_CACHE_OK_MS = 10 * 60 * 1000;
 const FUNDING_CACHE_FAIL_MS = 60 * 1000;
@@ -35,6 +38,24 @@ export function fundingApr(eightHourRate: number): number {
 
 export function fundingRateMeetsThreshold(eightHourRate: number): boolean {
   return Number.isFinite(eightHourRate) && fundingApr(eightHourRate) >= MIN_APR_THRESHOLD;
+}
+
+/** ショートがファンディングを支払う側。0 ちょうどは手数料を払って出ない */
+export function fundingRateIsCostly(eightHourRate: number): boolean {
+  return Number.isFinite(eightHourRate) && eightHourRate < 0;
+}
+
+/** 8%以上のうち年利がいちばん高い1銘柄。同率は BTC、ETH、SOL の順で先に並ぶ方 */
+export function selectFundingEntrySymbol(
+  rates: ReadonlyMap<string, number | null>
+): { symbol: string; rate: number } | null {
+  let best: { symbol: string; rate: number } | null = null;
+  for (const symbol of DELTA_NEUTRAL_SYMBOLS) {
+    const rate = rates.get(symbol);
+    if (rate === null || rate === undefined || !fundingRateMeetsThreshold(rate)) continue;
+    if (!best || rate > best.rate) best = { symbol, rate };
+  }
+  return best;
 }
 
 export function shortSpikeReached(entryPrice: number, price: number): boolean {
@@ -196,30 +217,29 @@ export async function runDeltaNeutralTick(io: DeltaNeutralIo): Promise<string[]>
           `[FUNDING_FEE_RECEIVED] ${sym} +$${paid.toFixed(4)} FR=${(rate * 100).toFixed(4)}% 年利≈${(fundingApr(rate) * 100).toFixed(2)}%`
         );
       }
-      if (!fundingRateMeetsThreshold(rate)) {
-        const closed = await closeHedge(io, sym, px, "FUNDING_APR_EXIT", nextIso);
+      if (fundingRateIsCostly(rate)) {
+        const closed = await closeHedge(io, sym, px, "FUNDING_NEGATIVE_EXIT", nextIso);
         if (closed) {
           lines.push(
-            `[FUNDING_APR_EXIT] ${sym} 年利≈${(fundingApr(rate) * 100).toFixed(2)}% が ${(MIN_APR_THRESHOLD * 100).toFixed(0)}% 未満 残高=$${io.state.cashBalance.toFixed(2)}`
+            `[FUNDING_NEGATIVE_EXIT] ${sym} 年利≈${(fundingApr(rate) * 100).toFixed(2)}% がマイナスのためクローズ 残高=$${io.state.cashBalance.toFixed(2)}`
           );
         }
       }
     }
   }
 
-  const equity = hedgeEquity(io);
-  for (const sym of DELTA_NEUTRAL_SYMBOLS) {
-    const rate = rates.get(sym);
-    if (rate === null || rate === undefined || !fundingRateMeetsThreshold(rate)) continue;
-    const hedge = io.state.hedges.get(sym);
-    if (hedge?.active) continue;
-    const px = io.marks[sym];
-    if (!(px > 0)) continue;
-    const opened = await openHedge(io, sym, px, equity, rate, nextIso);
-    if (opened) {
-      lines.push(
-        `[新規・デルタニュートラル] ${sym} qty=${opened.qty} 現物名目≈${opened.pct.toFixed(2)}% 建値=${formatSpotUsd(px)} 年利≈${(fundingApr(rate) * 100).toFixed(2)}% 残高=$${io.state.cashBalance.toFixed(2)}`
-      );
+  const anyActive = [...io.state.hedges.values()].some((hedge) => hedge.active);
+  if (!anyActive) {
+    const best = selectFundingEntrySymbol(rates);
+    const px = best ? io.marks[best.symbol] : 0;
+    if (best && px > 0) {
+      const equity = hedgeEquity(io);
+      const opened = await openHedge(io, best.symbol, px, equity, best.rate, nextIso);
+      if (opened) {
+        lines.push(
+          `[新規・デルタニュートラル] ${best.symbol} qty=${opened.qty} 現物名目≈${opened.pct.toFixed(2)}% 建値=${formatSpotUsd(px)} 年利≈${(fundingApr(best.rate) * 100).toFixed(2)}% 残高=$${io.state.cashBalance.toFixed(2)}`
+        );
+      }
     }
   }
 
@@ -710,6 +730,8 @@ async function publishStatus(
     await persistIsolatedBook(io, rates, lines);
     return;
   }
+  const anyActive = [...io.state.hedges.values()].some((hedge) => hedge.active);
+  const best = selectFundingEntrySymbol(rates);
   const statusSymbols: BotStatusSymbol[] = [];
   for (const sym of io.watchSymbols) {
     const hedge = io.state.hedges.get(sym);
@@ -722,6 +744,8 @@ async function publishStatus(
         blocks.push("NO_SIGNAL");
       } else if (!fundingRateMeetsThreshold(rate)) {
         blocks.push("FUNDING_HOLD");
+      } else if (anyActive || best?.symbol !== sym) {
+        blocks.push("FUNDING_NOT_BEST");
       }
     }
     statusSymbols.push({
@@ -737,7 +761,7 @@ async function publishStatus(
     symbols: statusSymbols,
     globalBlock: any
       ? null
-      : "ファンディングの年利が8%未満の銘柄は見送り、両建てはしていません",
+      : "年利8%以上でいちばん高い1銘柄だけ両建てします。いまは現金です",
   });
   const held = DELTA_NEUTRAL_SYMBOLS.map((sym) => {
     const hedge = io.state.hedges.get(sym);

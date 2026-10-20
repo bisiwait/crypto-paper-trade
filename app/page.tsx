@@ -27,7 +27,7 @@ import {
 import WhaleMovesClient from "./whale-moves-client";
 import BtcOnchainCexClient from "./btc-onchain-cex-client";
 import { INITIAL_BALANCE_USD } from "../src/lib/constants";
-import { DELTA_BOOK_SYMBOL, parseDeltaBookSnapshot } from "../src/lib/delta-book";
+import { DELTA_BOOK_SYMBOL, parseDeltaBookSnapshot, type DeltaBookQuote } from "../src/lib/delta-book";
 import {
   botBlockReasonLabel,
   parseBotStatusRow,
@@ -78,11 +78,25 @@ const DASHBOARD_MARKET_LABEL = DASHBOARD_FEE_EXCHANGE_ID.toUpperCase();
 const DASHBOARD_TAKER_FEE_PCT = getPaperTakerFeeRate(DASHBOARD_FEE_EXCHANGE_ID) * 100;
 const DASHBOARD_FEE_HINT = `${DASHBOARD_MARKET_LABEL} 現物 Taker ${DASHBOARD_TAKER_FEE_PCT.toFixed(2)}%`;
 
+function deltaQuoteDecision(quote: DeltaBookQuote, quotes: DeltaBookQuote[]): string {
+  if (quote.hedged) return "両建て中";
+  if (quotes.some((item) => item.hedged)) return "保有中は乗り換えない";
+  if (quote.apr === null || quote.apr < 0.08) return "見送り";
+  let best: DeltaBookQuote | null = null;
+  for (const item of quotes) {
+    if (item.apr === null || item.apr < 0.08) continue;
+    if (!best || (best.apr !== null && item.apr > best.apr)) best = item;
+  }
+  if (best?.symbol === quote.symbol) return "新規候補";
+  return "より高い銘柄があるため見送り";
+}
+
 function deltaEventLabel(reason: string): string {
   if (reason === "FUNDING_FEE_RECEIVED") return "ファンディング受取";
   if (reason === "HEDGE_OPENED") return "両建て開始";
   if (reason === "SAFETY_CLOSE_PRICE_SPIKE") return "価格が建値から30%上がったためクローズ";
   if (reason === "FUNDING_APR_EXIT") return "年利が8%を下回ったためクローズ";
+  if (reason === "FUNDING_NEGATIVE_EXIT") return "ファンディングがマイナスのためクローズ";
   return reason;
 }
 
@@ -1148,8 +1162,8 @@ export default function Home() {
               </h3>
               <p className="mt-1 text-xs leading-relaxed text-teal-100/80">
                 上の総資産とは別の {formatUsdOnly(INITIAL_BALANCE_USD)} です。BTC / ETH / SOL
-                のファンディング年利が 8% 以上のときだけ、現物買いと先物ショートを同数量で持ちます。
-                実注文は出していません。
+                のうち、ファンディング年利が 8% 以上でいちばん高い 1 銘柄だけを両建てにします。現物名目は資産の半分です。保有中は乗り換えず、ファンディングがマイナスになったときと、建値から
+                30% 上がったときだけ閉じます。実注文は出していません。
               </p>
             </div>
             {deltaBook?.updatedAt ? (
@@ -1161,7 +1175,7 @@ export default function Home() {
           {deltaBook === null ? (
             <p className="mt-4 text-sm text-teal-50/90">
               ボットの次の更新から、現金残高と各銘柄の年利がここに出ます。年利が 8%
-              未満のあいだは建玉を持ちません。
+              以上でいちばん高い 1 銘柄だけ新規にします。建玉のあとは乗り換えません。
             </p>
           ) : (
             <>
@@ -1195,7 +1209,7 @@ export default function Home() {
                       ? "ファンディング取得待ち"
                       : `8時間 ${(q.eightHourRate * 100).toFixed(4)}% / 年利 ${(q.apr * 100).toFixed(2)}%`}
                     {" · "}
-                    {q.hedged ? "両建て中" : q.apr !== null && q.apr >= 0.08 ? "条件達成" : "見送り"}
+                    {deltaQuoteDecision(q, deltaBook.quotes)}
                   </li>
                 ))}
               </ul>
@@ -1210,7 +1224,7 @@ export default function Home() {
                 </ul>
               ) : (
                 <p className="mt-3 text-[11px] text-teal-100/70">
-                  いまは現金のままです。年利が 8% を超えた銘柄だけ両建てにします。
+                  いまは現金のままです。年利が 8% 以上で、いちばん高い 1 銘柄だけ両建てにします。
                 </p>
               )}
               {deltaBook.events.length > 0 ? (

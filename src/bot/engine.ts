@@ -1281,7 +1281,7 @@ export function startBot() {
   console.log(
     BOT_STRATEGY_MODE === "swing"
       ? "[BOT STRATEGY] swing: 従来の時間足スイング。現金の年7%積算は行わない"
-      : `[BOT STRATEGY] yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%を複利積算。${YIELD_TREND_SYMBOLS.join(",")} は日足終値が EMA200 を上回っているときだけ資産の ${(YIELD_TREND_WEIGHT * 100).toFixed(0)}% をロングし、下回ったら手仕舞う。1時間足スイングの新規は停止。同じプロセスで別ペーパー $${INITIAL_BALANCE_USD.toFixed(0)} の両建て（${DELTA_NEUTRAL_SYMBOLS.join(",")}、年利 ${(MIN_APR_THRESHOLD * 100).toFixed(0)}% 未満は現金）も検証する。日足の建玉は閉じない。実注文は出さない`
+      : `[BOT STRATEGY] yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%を複利積算。${YIELD_TREND_SYMBOLS.join(",")} は日足終値が EMA200 を上回っているときだけ資産の ${(YIELD_TREND_WEIGHT * 100).toFixed(0)}% をロングし、下回ったら手仕舞う。1時間足スイングの新規は停止。同じプロセスで別ペーパー $${INITIAL_BALANCE_USD.toFixed(0)} の両建て（${DELTA_NEUTRAL_SYMBOLS.join(",")}のうち年利 ${(MIN_APR_THRESHOLD * 100).toFixed(0)}% 以上で最高の1銘柄へ資産の半分を集中。ファンディングがマイナスになるまで保持し、保有中は乗り換えない）も検証する。日足の建玉は閉じない。実注文は出さない`
   );
   const legFee = (price: number, amount: number = DEFAULT_POSITION_QTY) =>
     paperTakerLegFeeUsd(paperFeeExchangeId, price, amount);
