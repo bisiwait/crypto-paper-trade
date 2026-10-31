@@ -4,12 +4,8 @@
     "builder": "DOCKERFILE",
     "dockerfilePath": "Dockerfile",
     "watchPatterns": [
-      "app/**",
       "src/**",
       "scripts/**",
-      "public/**",
-      "proxy.ts",
-      "next.config.ts",
       "package.json",
       "package-lock.json",
       "tsconfig.json",

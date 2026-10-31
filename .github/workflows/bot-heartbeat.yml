@@ -1,0 +1,47 @@
+name: Bot heartbeat
+
+on:
+  schedule:
+    # 毎時。落ちたまま数日気づかないのを避ける。GitHub の分数を使い切らない間隔。
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when bot_status has not updated
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          python3 << 'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+
+          base = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+          key = os.environ.get("SUPABASE_ANON_KEY", "").strip()
+          if not base or not key:
+              raise SystemExit("SUPABASE_URL or SUPABASE_ANON_KEY secret is missing")
+
+          req = urllib.request.Request(
+              base + "/rest/v1/bot_status?id=eq.1&select=updatedat",
+              headers={
+                  "apikey": key,
+                  "Authorization": "Bearer " + key,
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as res:
+              rows = json.load(res)
+          if not rows or not rows[0].get("updatedat"):
+              raise SystemExit("bot_status row is missing")
+
+          raw = rows[0]["updatedat"]
+          updated = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+          minutes = (datetime.now(timezone.utc) - updated).total_seconds() / 60
+          print(f"bot_status age_minutes={minutes:.1f}")
+          if minutes > 20:
+              raise SystemExit(
+                  f"bot heartbeat is stale: {minutes:.0f} minutes. Railway crypto-paper-trade may be crashed."
+              )
+          PY
