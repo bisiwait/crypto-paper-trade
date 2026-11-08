@@ -301,27 +301,33 @@ export function buildDeltaEquitySeriesFromEvents(params: {
 
   const events = [...snapshot.events].filter((e) => isSaneSeriesTime(e.at)).sort((a, b) => compareAt(a.at, b.at));
   const snapshotNotional = snapshot.hedges.reduce((a, h) => a + h.entryPrice * h.qty, 0);
-  const hasOpenCloseInWindow = events.some(
-    (e) => e.reason === "HEDGE_OPENED" || deltaExitReason(e.reason)
-  );
-  /** イベント20件に建玉開始が無いがいま両建て中 → 評価額は現金＋建値名目 */
-  let notional =
-    !hasOpenCloseInWindow && snapshotNotional > 0 ? snapshotNotional : 0;
+  const hedgedNow = snapshot.hedges.length > 0 && snapshotNotional > 0;
+  let replayNotional = 0;
   let prevCash = INITIAL_BALANCE_USD;
+
+  const equityAtEvent = (e: DeltaBookEvent): number => {
+    if (deltaExitReason(e.reason)) return e.cash;
+    if (e.reason === "FUNDING_FEE_RECEIVED" && hedgedNow) {
+      return e.cash + snapshotNotional;
+    }
+    if (e.reason === "HEDGE_OPENED" && replayNotional > 0) {
+      return e.cash + replayNotional;
+    }
+    return e.cash + replayNotional;
+  };
 
   const pushFromEvent = (e: DeltaBookEvent) => {
     if (e.reason === "HEDGE_OPENED") {
       const deployed = prevCash - e.cash;
       if (deployed > 0) {
-        notional = deployed / (1 + 2 * DELTA_TAKER);
+        replayNotional = deployed / (1 + 2 * DELTA_TAKER);
       }
     } else if (deltaExitReason(e.reason)) {
-      notional = 0;
+      replayNotional = 0;
     }
-    const equity = e.cash + notional;
     points.push({
       at: e.at,
-      equityUsd: roundUsd2(equity),
+      equityUsd: roundUsd2(equityAtEvent(e)),
       cashUsd: roundUsd2(e.cash),
     });
     prevCash = e.cash;
@@ -329,7 +335,8 @@ export function buildDeltaEquitySeriesFromEvents(params: {
 
   for (const e of events) pushFromEvent(e);
 
-  if (snapshot.updatedAt && compareAt(snapshot.updatedAt, points[points.length - 1]!.at) !== 0) {
+  const lastAt = points[points.length - 1]?.at;
+  if (snapshot.updatedAt && (!lastAt || compareAt(snapshot.updatedAt, lastAt) > 0)) {
     points.push({
       at: snapshot.updatedAt,
       equityUsd: roundUsd2(snapshot.equity),
@@ -454,7 +461,7 @@ export async function buildEquityHistoryResponse(params: {
       pnlVsInitialUsd: roundUsd2(deltaCurrent - INITIAL_BALANCE_USD),
       points: deltaPoints,
       dataNote:
-        "評価額＝現金＋両建て建値名目。口座は 2,000 USD 開始。履歴イベントは最大20件のため、起点以降の段差は過去の手数料損をまとめて表した見え方です。",
+        "評価額＝現金＋両建て建値名目。口座は 2,000 USD 開始。保存イベントは最大20件（ファンディング区間が中心）。",
     },
   };
 }
