@@ -67,10 +67,36 @@ function compareAt(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
-function earliestIso(candidates: Array<string | null | undefined>): string {
-  const valid = candidates.filter((s): s is string => typeof s === "string" && s.trim() !== "");
-  if (valid.length === 0) return new Date(0).toISOString();
-  return valid.sort(compareAt)[0]!;
+/** グラフに載せる最早時刻（異常な epoch や未設定ベースラインを除外） */
+const SERIES_MIN_MS = Date.parse("2024-06-01T00:00:00.000Z");
+
+function parseMs(iso: string): number | null {
+  const t = new Date(iso).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+function isSaneSeriesTime(iso: string): boolean {
+  const ms = parseMs(iso);
+  return ms !== null && ms >= SERIES_MIN_MS;
+}
+
+function earliestSaneIso(candidates: Array<string | null | undefined>): string | null {
+  let best: string | null = null;
+  let bestMs = Infinity;
+  for (const raw of candidates) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    if (!isSaneSeriesTime(raw)) continue;
+    const ms = parseMs(raw)!;
+    if (ms < bestMs) {
+      bestMs = ms;
+      best = raw;
+    }
+  }
+  return best;
+}
+
+function dropAbsurdPoints(points: EquityHistoryPoint[]): EquityHistoryPoint[] {
+  return points.filter((p) => isSaneSeriesTime(p.at));
 }
 
 type OpenLong = { qty: number; entryPrice: number };
@@ -135,25 +161,43 @@ export function buildYieldTrendEquitySeries(params: {
   marks?: Record<string, number>;
 }): EquityHistoryPoint[] {
   const { trades, balances, baselineAt, feeExchangeId, marks } = params;
-  const startAt = earliestIso([
-    baselineAt,
-    balances[0]?.executedat,
-    trades.find((t) => YIELD_SYMBOL_SET.has(t.symbol))?.executedat,
-  ]);
+  const sortedBalances = [...balances]
+    .filter((b) => isSaneSeriesTime(b.executedat))
+    .sort((a, b) => {
+      const d = compareAt(a.executedat, b.executedat);
+      if (d !== 0) return d;
+      return (a.id ?? 0) - (b.id ?? 0);
+    });
 
-  const sortedBalances = [...balances].sort((a, b) => {
-    const d = compareAt(a.executedat, b.executedat);
-    if (d !== 0) return d;
-    return (a.id ?? 0) - (b.id ?? 0);
-  });
+  const firstTradeAt = trades.find((t) => YIELD_SYMBOL_SET.has(t.symbol))?.executedat;
+  const bootstrapAt = earliestSaneIso([baselineAt]);
+  const firstBalAt = sortedBalances[0]?.executedat ?? null;
 
-  const points: EquityHistoryPoint[] = [
-    {
-      at: startAt,
+  const points: EquityHistoryPoint[] = [];
+  if (
+    bootstrapAt &&
+    firstBalAt &&
+    compareAt(bootstrapAt, firstBalAt) < 0
+  ) {
+    points.push({
+      at: bootstrapAt,
       equityUsd: INITIAL_BALANCE_USD,
       cashUsd: INITIAL_BALANCE_USD,
-    },
-  ];
+    });
+  } else if (!firstBalAt && bootstrapAt) {
+    points.push({
+      at: bootstrapAt,
+      equityUsd: INITIAL_BALANCE_USD,
+      cashUsd: INITIAL_BALANCE_USD,
+    });
+  } else if (!firstBalAt && earliestSaneIso([firstTradeAt])) {
+    const at = earliestSaneIso([firstTradeAt])!;
+    points.push({
+      at,
+      equityUsd: INITIAL_BALANCE_USD,
+      cashUsd: INITIAL_BALANCE_USD,
+    });
+  }
 
   for (let i = 0; i < sortedBalances.length; i++) {
     const row = sortedBalances[i]!;
@@ -168,7 +212,15 @@ export function buildYieldTrendEquitySeries(params: {
     });
   }
 
-  return downsample(points);
+  if (points.length === 0) {
+    points.push({
+      at: new Date().toISOString(),
+      equityUsd: INITIAL_BALANCE_USD,
+      cashUsd: INITIAL_BALANCE_USD,
+    });
+  }
+
+  return downsample(dropAbsurdPoints(points));
 }
 
 function deltaExitReason(reason: string): boolean {
@@ -184,23 +236,36 @@ export function buildDeltaEquitySeriesFromEvents(params: {
   baselineAt: string | null;
 }): EquityHistoryPoint[] {
   const { snapshot, baselineAt } = params;
-  const startAt = earliestIso([
-    baselineAt,
-    snapshot?.events[0]?.at,
-    snapshot?.updatedAt,
-  ]);
+  const points: EquityHistoryPoint[] = [];
 
-  const points: EquityHistoryPoint[] = [
-    {
-      at: startAt,
+  if (!snapshot) {
+    const lone = earliestSaneIso([baselineAt]);
+    if (lone) {
+      points.push({
+        at: lone,
+        equityUsd: INITIAL_BALANCE_USD,
+        cashUsd: INITIAL_BALANCE_USD,
+      });
+    }
+    return points.length > 0 ? points : [{ at: new Date().toISOString(), equityUsd: INITIAL_BALANCE_USD, cashUsd: INITIAL_BALANCE_USD }];
+  }
+
+  const events = [...snapshot.events].filter((e) => isSaneSeriesTime(e.at)).sort((a, b) => compareAt(a.at, b.at));
+  const firstEventAt = events[0]?.at ?? null;
+  const bootstrapAt = earliestSaneIso([baselineAt]);
+  if (bootstrapAt && firstEventAt && compareAt(bootstrapAt, firstEventAt) < 0) {
+    points.push({
+      at: bootstrapAt,
       equityUsd: INITIAL_BALANCE_USD,
       cashUsd: INITIAL_BALANCE_USD,
-    },
-  ];
-
-  if (!snapshot) return points;
-
-  const events = [...snapshot.events].sort((a, b) => compareAt(a.at, b.at));
+    });
+  } else if (!firstEventAt && bootstrapAt) {
+    points.push({
+      at: bootstrapAt,
+      equityUsd: INITIAL_BALANCE_USD,
+      cashUsd: INITIAL_BALANCE_USD,
+    });
+  }
   let notional = 0;
   let prevCash = INITIAL_BALANCE_USD;
 
@@ -238,7 +303,7 @@ export function buildDeltaEquitySeriesFromEvents(params: {
     };
   }
 
-  return downsample(points);
+  return downsample(dropAbsurdPoints(points));
 }
 
 async function fetchAllTrades(client: SupabaseClient): Promise<TradeSettlementRow[]> {
@@ -296,7 +361,7 @@ export async function buildEquityHistoryResponse(params: {
     params.client.from("bot_status").select("symbols,updatedat").eq("id", 1).maybeSingle(),
   ]);
 
-  const effectiveBaseline = earliestIso([baselineAt, resetAt]);
+  const effectiveBaseline = earliestSaneIso([baselineAt, resetAt]);
 
   const yieldPoints = buildYieldTrendEquitySeries({
     trades,
