@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import useSWR from "swr";
 import {
   CartesianGrid,
@@ -49,32 +49,18 @@ function chartRows(book: EquityHistoryBook) {
     at: p.at,
     label: formatBangkokDateTime(new Date(p.at)),
     equity: p.equityUsd,
-    cash: p.cashUsd,
   }));
 }
 
-function EquitySection({
-  book,
-  showCashLine,
-}: {
-  book: EquityHistoryBook;
-  showCashLine: boolean;
-}) {
+function EquitySection({ book }: { book: EquityHistoryBook }) {
   const rows = useMemo(() => chartRows(book), [book]);
   const yDomain: [number, number] = [0, 3000];
 
   return (
     <section className="rounded-2xl border border-white/10 bg-black/25 p-5 shadow-lg backdrop-blur-sm md:p-6">
       <p className="mb-3 rounded-lg border border-sky-500/20 bg-sky-950/30 px-3 py-2 text-sm text-sky-100/90">
-        <strong className="text-sky-200">見方:</strong>{" "}
-        <span className="text-sky-100">水色の「評価額」＝現金＋保有コイン（または両建て分）の合計</span>
-        です。損益は右上の「初期比」と、点線の「初期 $2,000」から読みます。
-        {showCashLine ? (
-          <>
-            {" "}
-            紫の「現金」はウォレット残高だけ（コイン買いで下がっても、評価額はコイン分が足されて残ります）。
-          </>
-        ) : null}
+        <strong className="text-sky-200">見方:</strong> 表示は評価額のみです。損益は右上の「初期比」と点線の「初期
+        $2,000」から読みます。
       </p>
 
       <header className="mb-4 flex flex-col gap-2 border-b border-white/10 pb-4 sm:flex-row sm:items-end sm:justify-between">
@@ -115,14 +101,13 @@ function EquitySection({
                 borderRadius: 8,
               }}
               labelStyle={{ color: "#e4e4e7" }}
-              formatter={(value, name) => {
+              formatter={(value) => {
                 const n = typeof value === "number" ? value : Number(value);
-                const label = name === "equity" ? "評価額" : "現金";
-                return [Number.isFinite(n) ? formatUsd(n) : "—", label];
+                return [Number.isFinite(n) ? formatUsd(n) : "—", "評価額"];
               }}
             />
             <Legend
-              formatter={(value) => (value === "equity" ? "評価額" : "現金")}
+              formatter={() => "評価額"}
               wrapperStyle={{ fontSize: 12, color: "#d4d4d8" }}
             />
             <ReferenceLine
@@ -140,18 +125,6 @@ function EquitySection({
               dot={false}
               activeDot={{ r: 4 }}
             />
-            {showCashLine ? (
-              <Line
-                type="monotone"
-                dataKey="cash"
-                name="cash"
-                stroke="#a78bfa"
-                strokeWidth={1.5}
-                dot={false}
-                strokeDasharray="5 3"
-                opacity={0.85}
-              />
-            ) : null}
           </LineChart>
         </ResponsiveContainer>
       </div>
@@ -163,7 +136,6 @@ function EquitySection({
 }
 
 export default function EquityHistoryPage() {
-  const [showCashLine, setShowCashLine] = useState(false);
   const { data, error: swrError, isLoading } = useSWR("equity-history", fetchEquityHistory);
   const error = swrError instanceof Error ? swrError.message : swrError ? String(swrError) : null;
 
@@ -178,15 +150,6 @@ export default function EquityHistoryPage() {
               システムトレード（日足トレンド）とデルタニュートラルは、それぞれ初期 2,000 USD
               の別帳簿です。合算せず、下の2グラフで分けて表示しています。トップページの総資産とは別口座です。
             </p>
-            <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm text-zinc-300">
-              <input
-                type="checkbox"
-                className="rounded border-white/30"
-                checked={showCashLine}
-                onChange={(e) => setShowCashLine(e.target.checked)}
-              />
-              内訳として「現金」線も表示（評価額だけ見るときはオフ推奨）
-            </label>
           </div>
           <div className="flex flex-wrap gap-2">
             <Link
@@ -222,8 +185,8 @@ export default function EquityHistoryPage() {
               集計: {formatBangkokDateTime(new Date(data.asOf))}
               {data.baselineAt ? ` ・ 起点 ${formatBangkokDateTime(new Date(data.baselineAt))}` : null}
             </p>
-            <EquitySection book={data.yieldTrend} showCashLine={showCashLine} />
-            <EquitySection book={data.deltaNeutral} showCashLine={showCashLine} />
+            <EquitySection book={data.yieldTrend} />
+            <EquitySection book={data.deltaNeutral} />
           </>
         ) : null}
       </div>

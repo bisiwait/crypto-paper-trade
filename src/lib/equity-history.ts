@@ -300,7 +300,13 @@ export function buildDeltaEquitySeriesFromEvents(params: {
   }
 
   const events = [...snapshot.events].filter((e) => isSaneSeriesTime(e.at)).sort((a, b) => compareAt(a.at, b.at));
-  let notional = 0;
+  const snapshotNotional = snapshot.hedges.reduce((a, h) => a + h.entryPrice * h.qty, 0);
+  const hasOpenCloseInWindow = events.some(
+    (e) => e.reason === "HEDGE_OPENED" || deltaExitReason(e.reason)
+  );
+  /** イベント20件に建玉開始が無いがいま両建て中 → 評価額は現金＋建値名目 */
+  let notional =
+    !hasOpenCloseInWindow && snapshotNotional > 0 ? snapshotNotional : 0;
   let prevCash = INITIAL_BALANCE_USD;
 
   const pushFromEvent = (e: DeltaBookEvent) => {
@@ -448,7 +454,7 @@ export async function buildEquityHistoryResponse(params: {
       pnlVsInitialUsd: roundUsd2(deltaCurrent - INITIAL_BALANCE_USD),
       points: deltaPoints,
       dataNote:
-        "口座は常に 2,000 USD 開始。左端の 2,000 は起点で、保存イベントは最大20件のため、その直後の点からは既に手数料分を反映した評価額（例: 約1,945）に落ちて見えることがあります。",
+        "評価額＝現金＋両建て建値名目。口座は 2,000 USD 開始。履歴イベントは最大20件のため、起点以降の段差は過去の手数料損をまとめて表した見え方です。",
     },
   };
 }
