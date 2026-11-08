@@ -231,6 +231,55 @@ function deltaExitReason(reason: string): boolean {
   );
 }
 
+function isoBefore(iso: string, deltaMs = 1): string {
+  const ms = parseMs(iso);
+  if (ms === null) return iso;
+  return new Date(ms - deltaMs).toISOString();
+}
+
+/** デルタ口座はイベントが20件しか残らないため、左端に 2,000 起点を必ず挿す */
+function ensureDeltaInitialAnchor(
+  points: EquityHistoryPoint[],
+  baselineAt: string | null,
+  snapshot: DeltaBookSnapshot
+): EquityHistoryPoint[] {
+  const events = snapshot.events.filter((e) => isSaneSeriesTime(e.at));
+  const firstAt = earliestSaneIso([baselineAt, events[0]?.at, snapshot.updatedAt]);
+  if (!firstAt) {
+    return points.length > 0
+      ? points
+      : [
+          {
+            at: new Date().toISOString(),
+            equityUsd: INITIAL_BALANCE_USD,
+            cashUsd: INITIAL_BALANCE_USD,
+          },
+        ];
+  }
+
+  const anchorAt =
+    baselineAt && isSaneSeriesTime(baselineAt) && compareAt(baselineAt, firstAt) < 0
+      ? baselineAt
+      : isoBefore(firstAt);
+
+  const alreadyAnchored = points.some(
+    (p) =>
+      Math.abs(p.equityUsd - INITIAL_BALANCE_USD) < 0.01 &&
+      compareAt(p.at, firstAt) <= 0
+  );
+
+  if (alreadyAnchored) return points;
+
+  return [
+    {
+      at: anchorAt,
+      equityUsd: INITIAL_BALANCE_USD,
+      cashUsd: INITIAL_BALANCE_USD,
+    },
+    ...points,
+  ];
+}
+
 export function buildDeltaEquitySeriesFromEvents(params: {
   snapshot: DeltaBookSnapshot | null;
   baselineAt: string | null;
@@ -251,21 +300,6 @@ export function buildDeltaEquitySeriesFromEvents(params: {
   }
 
   const events = [...snapshot.events].filter((e) => isSaneSeriesTime(e.at)).sort((a, b) => compareAt(a.at, b.at));
-  const firstEventAt = events[0]?.at ?? null;
-  const bootstrapAt = earliestSaneIso([baselineAt]);
-  if (bootstrapAt && firstEventAt && compareAt(bootstrapAt, firstEventAt) < 0) {
-    points.push({
-      at: bootstrapAt,
-      equityUsd: INITIAL_BALANCE_USD,
-      cashUsd: INITIAL_BALANCE_USD,
-    });
-  } else if (!firstEventAt && bootstrapAt) {
-    points.push({
-      at: bootstrapAt,
-      equityUsd: INITIAL_BALANCE_USD,
-      cashUsd: INITIAL_BALANCE_USD,
-    });
-  }
   let notional = 0;
   let prevCash = INITIAL_BALANCE_USD;
 
@@ -303,7 +337,8 @@ export function buildDeltaEquitySeriesFromEvents(params: {
     };
   }
 
-  return downsample(dropAbsurdPoints(points));
+  const anchored = ensureDeltaInitialAnchor(points, baselineAt, snapshot);
+  return downsample(dropAbsurdPoints(anchored));
 }
 
 async function fetchAllTrades(client: SupabaseClient): Promise<TradeSettlementRow[]> {
@@ -413,7 +448,7 @@ export async function buildEquityHistoryResponse(params: {
       pnlVsInitialUsd: roundUsd2(deltaCurrent - INITIAL_BALANCE_USD),
       points: deltaPoints,
       dataNote:
-        "bot_status の DELTA_BOOK イベント（最大20件）と最新スナップショットから復元。長期は欠けるため、直近の推移が中心です。",
+        "口座は常に 2,000 USD 開始。左端の 2,000 は起点で、保存イベントは最大20件のため、その直後の点からは既に手数料分を反映した評価額（例: 約1,945）に落ちて見えることがあります。",
     },
   };
 }
