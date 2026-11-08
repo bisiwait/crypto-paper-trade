@@ -163,6 +163,7 @@ export function buildYieldTrendEquitySeries(params: {
   const { trades, balances, baselineAt, feeExchangeId, marks } = params;
   const sortedBalances = [...balances]
     .filter((b) => isSaneSeriesTime(b.executedat))
+    .filter((b) => !baselineAt || compareAt(b.executedat, baselineAt) >= 0)
     .sort((a, b) => {
       const d = compareAt(a.executedat, b.executedat);
       if (d !== 0) return d;
@@ -229,6 +230,20 @@ function deltaExitReason(reason: string): boolean {
     reason === "FUNDING_NEGATIVE_EXIT" ||
     reason === "SAFETY_CLOSE_PRICE_SPIKE"
   );
+}
+
+/** いま両建て中の銘柄だけ。hedges 配列に旧建玉が残っていても重ねない */
+function chartOpenHedgeNotional(snapshot: DeltaBookSnapshot): number {
+  const hedgedSymbols = new Set(
+    snapshot.quotes.filter((q) => q.hedged).map((q) => q.symbol)
+  );
+  let total = 0;
+  for (const h of snapshot.hedges) {
+    if (hedgedSymbols.size > 0 && !hedgedSymbols.has(h.symbol)) continue;
+    total += h.entryPrice * h.qty;
+  }
+  if (total > 0) return total;
+  return snapshot.hedges.reduce((m, h) => Math.max(m, h.entryPrice * h.qty), 0);
 }
 
 function isoBefore(iso: string, deltaMs = 1): string {
@@ -300,15 +315,19 @@ export function buildDeltaEquitySeriesFromEvents(params: {
   }
 
   const events = [...snapshot.events].filter((e) => isSaneSeriesTime(e.at)).sort((a, b) => compareAt(a.at, b.at));
-  const snapshotNotional = snapshot.hedges.reduce((a, h) => a + h.entryPrice * h.qty, 0);
-  const hedgedNow = snapshot.hedges.length > 0 && snapshotNotional > 0;
+  const snapshotNotional = chartOpenHedgeNotional(snapshot);
+  const hedgedNow = snapshotNotional > 0;
   let replayNotional = 0;
   let prevCash = INITIAL_BALANCE_USD;
 
   const equityAtEvent = (e: DeltaBookEvent): number => {
     if (deltaExitReason(e.reason)) return e.cash;
     if (e.reason === "FUNDING_FEE_RECEIVED" && hedgedNow) {
-      return e.cash + snapshotNotional;
+      const locked = Math.min(
+        snapshotNotional,
+        Math.max(0, snapshot.equity - e.cash)
+      );
+      return e.cash + locked;
     }
     if (e.reason === "HEDGE_OPENED" && replayNotional > 0) {
       return e.cash + replayNotional;
