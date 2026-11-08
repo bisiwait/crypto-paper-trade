@@ -127,12 +127,20 @@ export default function AnalyticsPage() {
               建玉の評価は常に全約定履歴でリプレイした上で行います。
             </p>
           </div>
-          <Link
-            href="/"
-            className="shrink-0 rounded-lg border border-white/20 bg-white/5 px-4 py-2 text-sm font-medium text-sky-200 transition hover:bg-white/10"
-          >
-            ← Dashboard
-          </Link>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <Link
+              href="/"
+              className="rounded-lg border border-white/20 bg-white/5 px-4 py-2 text-sm font-medium text-sky-200 transition hover:bg-white/10"
+            >
+              ← Dashboard
+            </Link>
+            <Link
+              href="/equity"
+              className="rounded-lg border border-white/20 bg-white/5 px-4 py-2 text-sm font-medium text-violet-200 transition hover:bg-white/10"
+            >
+              資産推移
+            </Link>
+          </div>
         </header>
 
         <div className="flex flex-wrap gap-2" role="tablist" aria-label="集計期間">

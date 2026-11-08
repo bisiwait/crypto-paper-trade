@@ -897,12 +897,18 @@ export default function Home() {
               <h1 className="mt-2 text-2xl font-bold md:text-4xl">
                 Trading Performance Dashboard
               </h1>
-              <p className="relative z-10 mt-3">
+              <p className="relative z-10 mt-3 flex flex-wrap gap-2">
                 <a
                   href="/analytics"
                   className="inline-flex items-center rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-sm font-medium text-sky-200 underline-offset-4 transition hover:border-sky-400/60 hover:bg-sky-500/20 hover:underline"
                 >
                   Analytics（全銘柄成績）→
+                </a>
+                <a
+                  href="/equity"
+                  className="inline-flex items-center rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 py-2 text-sm font-medium text-violet-200 underline-offset-4 transition hover:border-violet-400/60 hover:bg-violet-500/20 hover:underline"
+                >
+                  資産推移（試算別）→
                 </a>
               </p>
               <p className="mt-2 max-w-xl text-sm text-zinc-300">
