@@ -51,6 +51,10 @@ DASHBOARD_BASIC_AUTH_PASSWORD=長いランダムな文字列
 
 4. デプロイ完了後、スマホで公開 URL を開き、ID / パスワードを入力して表示を確認。
 
+**重要:** ダッシュボードサービスの **Config File が `railway.json` のまま**だと、`app/` だけの git push では再ビルドされず、画面上のグラフ等が古いまま残る。`app/` や `public/` を変えたのに本番が変わらないときは、Settings → Config-as-code が **`/railway.dashboard.json`** か確認するか、Deployments から **Redeploy** する。
+
+`/equity` では集計行に **グラフ UI: `delta-y-1800-2200-v3`** と出れば最新の縦軸設定が載っている。デルタ欄フッターに **縦軸 $1800–$2200** の表記もある。
+
 `proxy.ts` が上記 2 変数の設定時だけ全ページ・全 API を Basic 認証で保護する（ローカルは未設定なので素通り）。
 このサービスはダッシュボード専用。`npm run bot` は起動しない（`startCommand` は `npm start`）。
 

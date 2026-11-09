@@ -12,6 +12,7 @@ import { parseBotStatusRow } from "@/src/lib/bot-status";
 import { legFeeUsd, roundUsd2, tradeQuantity } from "@/src/lib/trade-settlement-maps";
 import type { TradeSettlementRow } from "@/src/lib/trade-settlement-maps";
 import { loadLatestResetStartAt, loadPnlBaselineAt } from "@/src/lib/performance-analytics";
+import { EQUITY_CHART_UI_REVISION } from "@/src/lib/equity-chart-axis";
 
 export type EquityHistoryPoint = {
   at: string;
@@ -34,6 +35,8 @@ export type EquityHistoryResponse = {
   ok: true;
   asOf: string;
   baselineAt: string | null;
+  /** グラフ UI のデプロイ確認用（本番で表示と一致するか見る） */
+  uiRevision: string;
   yieldTrend: EquityHistoryBook;
   deltaNeutral: EquityHistoryBook;
 };
@@ -460,6 +463,7 @@ export async function buildEquityHistoryResponse(params: {
     ok: true,
     asOf,
     baselineAt: effectiveBaseline,
+    uiRevision: EQUITY_CHART_UI_REVISION,
     yieldTrend: {
       bookId: "yield_trend",
       title: "システムトレード（日足トレンド）",

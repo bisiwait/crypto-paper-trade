@@ -1,38 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo } from "react";
 import useSWR from "swr";
-import {
-  CartesianGrid,
-  Legend,
-  Line,
-  LineChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
-import type { EquityHistoryBook, EquityHistoryResponse } from "@/src/lib/equity-history";
+import { EquityHistorySection } from "@/src/components/equity-history-section";
+import { chartYAxisForBook } from "@/src/lib/equity-chart-axis";
+import type { EquityHistoryResponse } from "@/src/lib/equity-history";
 import { formatBangkokDateTime } from "../lib/dashboard-datetime";
 
 type ApiErrorBody = { ok: false; error: string };
-
-function formatUsd(n: number): string {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(n);
-}
-
-function pnlTone(n: number): string {
-  if (n > 0) return "text-emerald-300";
-  if (n < 0) return "text-rose-300";
-  return "text-zinc-300";
-}
 
 async function fetchEquityHistory(): Promise<EquityHistoryResponse> {
   const res = await fetch("/api/equity-history", { cache: "no-store" });
@@ -42,105 +17,6 @@ async function fetchEquityHistory(): Promise<EquityHistoryResponse> {
     throw new Error(msg);
   }
   return json;
-}
-
-function chartRows(book: EquityHistoryBook) {
-  return book.points.map((p) => ({
-    at: p.at,
-    label: formatBangkokDateTime(new Date(p.at)),
-    equity: p.equityUsd,
-  }));
-}
-
-type EquitySectionProps = {
-  book: EquityHistoryBook;
-  yDomain: [number, number];
-  yTicks: number[];
-};
-
-function EquitySection({ book, yDomain, yTicks }: EquitySectionProps) {
-  const rows = useMemo(() => chartRows(book), [book]);
-
-  return (
-    <section className="rounded-2xl border border-white/10 bg-black/25 p-5 shadow-lg backdrop-blur-sm md:p-6">
-      <p className="mb-3 rounded-lg border border-sky-500/20 bg-sky-950/30 px-3 py-2 text-sm text-sky-100/90">
-        <strong className="text-sky-200">見方:</strong> 表示は評価額のみです。損益は右上の「初期比」と点線の「初期
-        $2,000」から読みます。
-      </p>
-
-      <header className="mb-4 flex flex-col gap-2 border-b border-white/10 pb-4 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h2 className="text-xl font-bold text-zinc-50">{book.title}</h2>
-          <p className="mt-1 text-sm text-zinc-400">{book.subtitle}</p>
-        </div>
-        <div className="text-right">
-          <p className="text-xs uppercase tracking-wider text-zinc-500">評価額</p>
-          <p className="text-2xl font-bold text-sky-100">{formatUsd(book.currentEquityUsd)}</p>
-          <p className={`text-sm font-medium ${pnlTone(book.pnlVsInitialUsd)}`}>
-            初期比 {book.pnlVsInitialUsd >= 0 ? "+" : ""}
-            {formatUsd(book.pnlVsInitialUsd)}（{book.initialBalanceUsd} 起点）
-          </p>
-        </div>
-      </header>
-
-      <div className="h-72 w-full min-w-0 md:h-80">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
-            <XAxis
-              dataKey="label"
-              tick={{ fill: "#a1a1aa", fontSize: 10 }}
-              interval="preserveStartEnd"
-              minTickGap={28}
-            />
-            <YAxis
-              type="number"
-              domain={yDomain}
-              ticks={yTicks}
-              allowDataOverflow
-              tick={{ fill: "#a1a1aa", fontSize: 11 }}
-              tickFormatter={(v) => `$${v}`}
-              width={64}
-            />
-            <Tooltip
-              contentStyle={{
-                background: "rgba(15,23,42,0.95)",
-                border: "1px solid rgba(255,255,255,0.15)",
-                borderRadius: 8,
-              }}
-              labelStyle={{ color: "#e4e4e7" }}
-              formatter={(value) => {
-                const n = typeof value === "number" ? value : Number(value);
-                return [Number.isFinite(n) ? formatUsd(n) : "—", "評価額"];
-              }}
-            />
-            <Legend
-              formatter={() => "評価額"}
-              wrapperStyle={{ fontSize: 12, color: "#d4d4d8" }}
-            />
-            <ReferenceLine
-              y={book.initialBalanceUsd}
-              stroke="rgba(56,189,248,0.55)"
-              strokeDasharray="4 4"
-              label={{ value: "初期", fill: "#7dd3fc", fontSize: 11, position: "insideTopRight" }}
-            />
-            <Line
-              type="monotone"
-              dataKey="equity"
-              name="equity"
-              stroke="#38bdf8"
-              strokeWidth={2}
-              dot={false}
-              activeDot={{ r: 4 }}
-            />
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-
-      <p className="mt-3 text-xs leading-relaxed text-zinc-500">{book.dataNote}</p>
-      <p className="mt-1 text-xs text-zinc-600">データ点: {book.points.length} 件</p>
-    </section>
-  );
 }
 
 export default function EquityHistoryPage() {
@@ -192,16 +68,27 @@ export default function EquityHistoryPage() {
             <p className="text-xs text-zinc-500">
               集計: {formatBangkokDateTime(new Date(data.asOf))}
               {data.baselineAt ? ` ・ 起点 ${formatBangkokDateTime(new Date(data.baselineAt))}` : null}
+              {data.uiRevision ? (
+                <span className="text-zinc-600">
+                  {" "}
+                  ・ グラフ UI: <code className="text-zinc-400">{data.uiRevision}</code>
+                </span>
+              ) : (
+                <span className="text-amber-400/90">
+                  {" "}
+                  ・ グラフ UI: 未更新（ダッシュボードの再デプロイ待ち。下のデルタ欄に「縦軸 $1800–$2200」が無ければ古いビルドです）
+                </span>
+              )}
             </p>
-            <EquitySection
+            <EquityHistorySection
               book={data.yieldTrend}
-              yDomain={[0, 3000]}
-              yTicks={[0, 750, 1500, 2250, 3000]}
+              yAxis={chartYAxisForBook("yield_trend")}
+              formatTimeLabel={formatBangkokDateTime}
             />
-            <EquitySection
+            <EquityHistorySection
               book={data.deltaNeutral}
-              yDomain={[1800, 2200]}
-              yTicks={[1800, 1900, 2000, 2100, 2200]}
+              yAxis={chartYAxisForBook("delta_neutral")}
+              formatTimeLabel={formatBangkokDateTime}
             />
           </>
         ) : null}
