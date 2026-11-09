@@ -52,10 +52,14 @@ function chartRows(book: EquityHistoryBook) {
   }));
 }
 
-function EquitySection({ book }: { book: EquityHistoryBook }) {
+type EquitySectionProps = {
+  book: EquityHistoryBook;
+  yDomain: [number, number];
+  yTicks: number[];
+};
+
+function EquitySection({ book, yDomain, yTicks }: EquitySectionProps) {
   const rows = useMemo(() => chartRows(book), [book]);
-  const yDomain: [number, number] =
-    book.bookId === "delta_neutral" ? [1800, 2200] : [0, 3000];
 
   return (
     <section className="rounded-2xl border border-white/10 bg-black/25 p-5 shadow-lg backdrop-blur-sm md:p-6">
@@ -90,10 +94,13 @@ function EquitySection({ book }: { book: EquityHistoryBook }) {
               minTickGap={28}
             />
             <YAxis
+              type="number"
               domain={yDomain}
+              ticks={yTicks}
+              allowDataOverflow
               tick={{ fill: "#a1a1aa", fontSize: 11 }}
               tickFormatter={(v) => `$${v}`}
-              width={56}
+              width={64}
             />
             <Tooltip
               contentStyle={{
@@ -186,8 +193,16 @@ export default function EquityHistoryPage() {
               集計: {formatBangkokDateTime(new Date(data.asOf))}
               {data.baselineAt ? ` ・ 起点 ${formatBangkokDateTime(new Date(data.baselineAt))}` : null}
             </p>
-            <EquitySection book={data.yieldTrend} />
-            <EquitySection book={data.deltaNeutral} />
+            <EquitySection
+              book={data.yieldTrend}
+              yDomain={[0, 3000]}
+              yTicks={[0, 750, 1500, 2250, 3000]}
+            />
+            <EquitySection
+              book={data.deltaNeutral}
+              yDomain={[1800, 2200]}
+              yTicks={[1800, 1900, 2000, 2100, 2200]}
+            />
           </>
         ) : null}
       </div>
