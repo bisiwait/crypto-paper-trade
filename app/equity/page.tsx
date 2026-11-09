@@ -54,7 +54,8 @@ function chartRows(book: EquityHistoryBook) {
 
 function EquitySection({ book }: { book: EquityHistoryBook }) {
   const rows = useMemo(() => chartRows(book), [book]);
-  const yDomain: [number, number] = [0, 3000];
+  const yDomain: [number, number] =
+    book.bookId === "delta_neutral" ? [1800, 2200] : [0, 3000];
 
   return (
     <section className="rounded-2xl border border-white/10 bg-black/25 p-5 shadow-lg backdrop-blur-sm md:p-6">
