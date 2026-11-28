@@ -1,9 +1,42 @@
+/**
+ * ペーパー口座を $2000 から取り直す（日足トレンド口座 + DELTA_BOOK 別ペーパー）。
+ * 使い方: npx tsx scripts/reset-paper-account.ts
+ * 実行後は Railway 上のボットを再起動すること（メモリ上の残高・建玉を捨てるため）。
+ */
 import { loadEnvConfig } from "@next/env";
 import { mergeEnvLocalIntoProcessEnv } from "./load-env-local";
 import { INITIAL_BALANCE_USD } from "../src/lib/constants";
+import { DELTA_BOOK_SYMBOL } from "../src/lib/delta-book";
 
 loadEnvConfig(process.cwd());
 mergeEnvLocalIntoProcessEnv();
+
+const WATCH_SYMBOLS = ["BTC/USDT", "SOL/USDT", "ETH/USDT", "ZEC/USDT"] as const;
+const DELTA_SYMBOLS = ["BTC/USDT", "ETH/USDT", "SOL/USDT"] as const;
+
+function freshDeltaDetail(nowIso: string): string {
+  return JSON.stringify({
+    cash: INITIAL_BALANCE_USD,
+    equity: INITIAL_BALANCE_USD,
+    updatedAt: nowIso,
+    hedges: [],
+    quotes: DELTA_SYMBOLS.map((symbol) => ({
+      symbol,
+      eightHourRate: null,
+      apr: null,
+      hedged: false,
+    })),
+    events: [
+      {
+        at: nowIso,
+        symbol: DELTA_BOOK_SYMBOL,
+        reason: "RESET_START",
+        amount: 0,
+        cash: INITIAL_BALANCE_USD,
+      },
+    ],
+  });
+}
 
 async function main() {
   const { isSupabaseConfigured, supabase } = await import("../src/lib/supabase");
@@ -37,24 +70,20 @@ async function main() {
     "portfolio_positions",
   ] as const;
   for (const table of optionalHistoryTables) {
-    const { error } = await supabase
-      .from(table)
-      .delete()
-      .not("id", "is", null);
+    const { error } = await supabase.from(table).delete().not("id", "is", null);
     if (error) {
-      // テーブル未作成環境では削除不可でも続行
       console.warn(`[reset] optional table skipped: ${table} (${error.message})`);
     } else {
       console.log(`[reset] optional table cleared: ${table}`);
     }
   }
 
-  const { error: clearBaselineError } = await supabase
+  const { error: baselineError } = await supabase
     .from("bot_settings")
-    .update({ pnl_baseline_at: null })
+    .update({ pnl_baseline_at: nowIso })
     .eq("id", 1);
-  if (clearBaselineError) {
-    console.warn(`[reset] bot_settings skip: ${clearBaselineError.message}`);
+  if (baselineError) {
+    console.warn(`[reset] bot_settings skip: ${baselineError.message}`);
   }
 
   const { error: insertBalanceError } = await supabase.from("balances").insert({
@@ -68,8 +97,58 @@ async function main() {
     throw new Error(`failed to insert initial balance: ${insertBalanceError.message}`);
   }
 
+  const statusSymbols = [
+    ...WATCH_SYMBOLS.map((symbol) => ({
+      symbol,
+      position: null,
+      perfectLong: false,
+      perfectShort: false,
+      blocks: [] as string[],
+    })),
+    {
+      symbol: DELTA_BOOK_SYMBOL,
+      position: null,
+      perfectLong: false,
+      perfectShort: false,
+      blocks: [] as string[],
+      detail: freshDeltaDetail(nowIso),
+    },
+  ];
+
+  const { error: statusError } = await supabase.from("bot_status").upsert(
+    {
+      id: 1,
+      symbols: statusSymbols,
+      global_block:
+        "ペーパー口座をリセットしました。日足口座・デルタ口座とも $2000 から再計測（profit_tactic）",
+      updatedat: nowIso,
+    },
+    { onConflict: "id" }
+  );
+  if (statusError) {
+    throw new Error(`failed to reset bot_status: ${statusError.message}`);
+  }
+
+  const [{ count: tradeCount }, { count: balCount }] = await Promise.all([
+    supabase.from("trades").select("id", { count: "exact", head: true }),
+    supabase.from("balances").select("id", { count: "exact", head: true }),
+  ]);
+
   console.log(
-    `[reset] done: trades=cleared balances=cleared start=$${INITIAL_BALANCE_USD.toFixed(2)} at ${nowIso}`
+    JSON.stringify(
+      {
+        ok: true,
+        at: nowIso,
+        trendCashUsd: INITIAL_BALANCE_USD,
+        deltaCashUsd: INITIAL_BALANCE_USD,
+        tradeRows: tradeCount ?? 0,
+        balanceRows: balCount ?? 0,
+        pnlBaselineAt: nowIso,
+        note: "Railway の crypto-paper-trade ボットを再起動してください",
+      },
+      null,
+      2
+    )
   );
 }
 

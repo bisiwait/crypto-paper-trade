@@ -14,8 +14,16 @@ import { TRADING_PAIRS } from "../../lib/trading-pairs";
 import { formatSpotUsd } from "../../lib/format-spot-usd";
 import { isSupabaseConfigured, supabase } from "../../lib/supabase";
 
+function readEnvNumber(key: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[key]?.trim();
+  if (!raw) return fallback;
+  const n = Number.parseFloat(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 /** 新規両建ての下限。保有中の出口には使わない（往復手数料の繰り返しを避ける） */
-export const MIN_APR_THRESHOLD = 0.08;
+export const MIN_APR_THRESHOLD = readEnvNumber("MIN_APR_THRESHOLD", 0.12, 0.05, 0.5);
 /** 建値からこの割合以上の上昇で、ショート側の強制決済を避けるため両建てを閉じる */
 export const MAX_DRAWDOWN_SHORT_PCT = 0.3;
 export const FUNDING_INTERVAL_MS = 8 * 60 * 60 * 1000;
@@ -26,7 +34,8 @@ const DELTA_NEUTRAL_SYMBOL_SET = new Set<string>(DELTA_NEUTRAL_SYMBOLS);
  * 集中する1銘柄へ割り当てる割合。現物名目はその半分（資産の50%）。
  * 以前の3銘柄×資産の1/6を、年利がいちばん高い1銘柄にまとめた大きさ。
  */
-export const DELTA_NEUTRAL_SLEEVE = 1;
+/** ヘッジへ割く評価額の割合（現物名目はその半分）。利益戦術の既定は 0.5 = 資産の25% */
+export const DELTA_NEUTRAL_SLEEVE = readEnvNumber("DELTA_NEUTRAL_SLEEVE", 0.5, 0.25, 1);
 
 const FUNDING_CACHE_OK_MS = 10 * 60 * 1000;
 const FUNDING_CACHE_FAIL_MS = 60 * 1000;
@@ -532,9 +541,60 @@ async function closeOrphan(
   return `[SELL_STRATEGY_SWITCH] ${sym} ${long ? "現物" : "ショート"}を閉じました 残高=$${io.state.cashBalance.toFixed(2)}`;
 }
 
+async function loadLatestResetStartAt(): Promise<string | null> {
+  if (!isSupabaseConfigured || !supabase) return null;
+  const { data, error } = await supabase
+    .from("balances")
+    .select("executedat")
+    .ilike("reason", "RESET_START%")
+    .order("executedat", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error || !data?.executedat) return null;
+  return String(data.executedat);
+}
+
+function applyFreshIsolatedBook(io: DeltaNeutralIo, resetAtIso: string): void {
+  io.state.cashBalance = INITIAL_BALANCE_USD;
+  io.state.events = [
+    {
+      at: resetAtIso,
+      symbol: DELTA_BOOK_SYMBOL,
+      reason: "RESET_START",
+      amount: 0,
+      cash: INITIAL_BALANCE_USD,
+    },
+  ];
+  for (const sym of DELTA_NEUTRAL_SYMBOLS) {
+    io.state.hedges.set(sym, emptyHedge());
+    const leg = io.legs.get(sym);
+    if (leg) {
+      leg.positionType = null;
+      leg.entryPrice = null;
+      leg.positionQty = 1;
+    }
+  }
+}
+
+/** 日足口座の RESET_START より古い DELTA_BOOK は信用しない（旧メモリの上書きを防ぐ） */
+function isSnapshotStaleVersusReset(snap: DeltaBookSnapshot, resetAtIso: string): boolean {
+  const resetMs = new Date(resetAtIso).getTime();
+  const snapMs = new Date(snap.updatedAt).getTime();
+  if (!Number.isFinite(resetMs)) return false;
+  if (!Number.isFinite(snapMs) || snapMs < resetMs - 2000) return true;
+  if (snap.hedges.length > 0) return true;
+  if (Math.abs(snap.cash - INITIAL_BALANCE_USD) > 1) {
+    const onlyReset =
+      snap.events.length === 1 && snap.events[0]?.reason === "RESET_START";
+    if (!onlyReset) return true;
+  }
+  return false;
+}
+
 async function hydrateIsolated(io: DeltaNeutralIo): Promise<void> {
   io.state.hydrated = true;
   if (!isSupabaseConfigured || !supabase) return;
+  const resetAt = await loadLatestResetStartAt();
   const { data, error } = await supabase
     .from("bot_status")
     .select("symbols")
@@ -549,6 +609,13 @@ async function hydrateIsolated(io: DeltaNeutralIo): Promise<void> {
   const parsed = parseBotStatusRow({ symbols: data?.symbols });
   const detail = parsed?.symbols.find((s) => s.symbol === DELTA_BOOK_SYMBOL)?.detail;
   const snap = parseDeltaBookSnapshot(detail);
+  if (resetAt && (!snap || isSnapshotStaleVersusReset(snap, resetAt))) {
+    applyFreshIsolatedBook(io, resetAt);
+    console.log(
+      `[DELTA NEUTRAL] 口座リセット（${resetAt}）より古いスナップショットを破棄し、$${INITIAL_BALANCE_USD.toFixed(0)} から再開します`
+    );
+    return;
+  }
   if (!snap) return;
   io.state.cashBalance = snap.cash;
   io.state.events = snap.events.slice(-DELTA_BOOK_EVENT_CAP);

@@ -27,6 +27,8 @@ import { parseWatchSymbolsFromEnv, TRADING_PAIRS } from "../lib/trading-pairs";
 import { adxAtEnd, rsiAtEnd, trendEntryStrengthScore } from "./trend-indicators";
 import {
   YIELD_TREND_APR,
+  YIELD_TREND_CONFIRM_DAYS,
+  YIELD_TREND_PEAK_DRAWDOWN_FRAC,
   YIELD_TREND_SYMBOLS,
   YIELD_TREND_WEIGHT,
   runYieldTrendTick,
@@ -34,6 +36,7 @@ import {
   type YieldTrendState,
 } from "./yield-trend";
 import {
+  DELTA_NEUTRAL_SLEEVE,
   DELTA_NEUTRAL_SYMBOLS,
   MIN_APR_THRESHOLD,
   runDeltaNeutralTick,
@@ -263,6 +266,11 @@ const BOT_STRATEGY_MODE = (() => {
   if (raw === "swing") return "swing" as const;
   if (raw === "delta_neutral") return "delta_neutral" as const;
   return "yield_trend" as const;
+})();
+
+const BOT_DELTA_NEUTRAL_ENABLED = (() => {
+  const raw = (process.env.BOT_DELTA_NEUTRAL_ENABLED ?? "false").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 })();
 
 /** 1 トレードあたりの最大許容グロス損（USD）。軍資金の 1% 固定 → 成行の強制損切り閾値 */
@@ -1281,7 +1289,7 @@ export function startBot() {
   console.log(
     BOT_STRATEGY_MODE === "swing"
       ? "[BOT STRATEGY] swing: 従来の時間足スイング。現金の年7%積算は行わない"
-      : `[BOT STRATEGY] yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%を複利積算。${YIELD_TREND_SYMBOLS.join(",")} は日足終値が EMA200 を上回っているときだけ資産の ${(YIELD_TREND_WEIGHT * 100).toFixed(0)}% をロングし、下回ったら手仕舞う。1時間足スイングの新規は停止。同じプロセスで別ペーパー $${INITIAL_BALANCE_USD.toFixed(0)} の両建て（${DELTA_NEUTRAL_SYMBOLS.join(",")}のうち年利 ${(MIN_APR_THRESHOLD * 100).toFixed(0)}% 以上で最高の1銘柄へ資産の半分を集中。ファンディングがマイナスになるまで保持し、保有中は乗り換えない）も検証する。日足の建玉は閉じない。実注文は出さない`
+      : `[BOT STRATEGY] profit_tactic/yield_trend: 現金は年${(YIELD_TREND_APR * 100).toFixed(2)}%複利。ロングは EMA200 上が${YIELD_TREND_CONFIRM_DAYS}日連続＋名目${(YIELD_TREND_WEIGHT * 100).toFixed(0)}%。手仕舞いは日足EMA割れまたはエントリー後ピークから${(YIELD_TREND_PEAK_DRAWDOWN_FRAC * 100).toFixed(0)}%下落。1hスイング新規は停止。デルタ両建て=${BOT_DELTA_NEUTRAL_ENABLED ? `on（年利≥${(MIN_APR_THRESHOLD * 100).toFixed(0)}%・名目${(DELTA_NEUTRAL_SLEEVE * 50).toFixed(0)}%）` : "off"}。実注文は出さない`
   );
   const legFee = (price: number, amount: number = DEFAULT_POSITION_QTY) =>
     paperTakerLegFeeUsd(paperFeeExchangeId, price, amount);
@@ -1421,20 +1429,25 @@ export function startBot() {
           upsertStatus: upsertBotStatus,
         });
         cashBalance = yieldTrendState.cashBalance;
-        const deltaLines = await runDeltaNeutralTick({
-          isolated: true,
-          exchange,
-          nowMs,
-          marks,
-          watchSymbols: [...DELTA_NEUTRAL_SYMBOLS],
-          takerFeeRate: paperTakerRate,
-          isTest: isExchangeTestnet,
-          legs: deltaLegs,
-          state: deltaNeutralState,
-          insertTrade: async () => true,
-          insertBalance: async () => true,
-          upsertStatus: async () => {},
-        });
+        const deltaLines: string[] = [];
+        if (BOT_DELTA_NEUTRAL_ENABLED) {
+          deltaLines.push(
+            ...(await runDeltaNeutralTick({
+              isolated: true,
+              exchange,
+              nowMs,
+              marks,
+              watchSymbols: [...DELTA_NEUTRAL_SYMBOLS],
+              takerFeeRate: paperTakerRate,
+              isTest: isExchangeTestnet,
+              legs: deltaLegs,
+              state: deltaNeutralState,
+              insertTrade: async () => true,
+              insertBalance: async () => true,
+              upsertStatus: async () => {},
+            }))
+          );
+        }
         if (nowMs - lastWaitStatusLogAt >= WAIT_STATUS_LOG_MS) {
           lastWaitStatusLogAt = nowMs;
           for (const line of lines) console.log(line);

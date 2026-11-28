@@ -4,15 +4,36 @@ import type { BotBlockReason, BotStatusSymbol } from "../lib/bot-status";
 import { TRADING_PAIRS } from "../lib/trading-pairs";
 import { formatSpotUsd } from "../lib/format-spot-usd";
 
+function readEnvNumber(key: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[key]?.trim();
+  if (!raw) return fallback;
+  const n = Number.parseFloat(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function readEnvInt(key: string, fallback: number, min: number, max: number): number {
+  return Math.floor(readEnvNumber(key, fallback, min, max));
+}
+
 /** ステーブルコイン運用の目安。ペーパー現金だけに乗せる。実弾の預入はしない。 */
-export const YIELD_TREND_APR = 0.07;
+export const YIELD_TREND_APR = readEnvNumber("YIELD_TREND_APR", 0.07, 0, 0.25);
 /** 日足の終値がこの EMA を上回っているあいだだけロングする */
 export const YIELD_TREND_EMA_PERIOD = 200;
 /**
- * シグナルが出た銘柄へ入れる資産割合。
+ * シグナルが出た銘柄へ入れる資産割合（利益戦術の既定は 25%）。
  * SOL と ETH が同時に上抜けても、手数料分の現金が残る大きさ。
  */
-export const YIELD_TREND_WEIGHT = 0.45;
+export const YIELD_TREND_WEIGHT = readEnvNumber("YIELD_TREND_WEIGHT", 0.25, 0.05, 0.5);
+/** 新規ロング前に、連続して EMA200 上の確定日足が必要な本数（ダマシ回避） */
+export const YIELD_TREND_CONFIRM_DAYS = readEnvInt("YIELD_TREND_CONFIRM_DAYS", 3, 1, 10);
+/** 保有中、エントリー後の最高終値からこの割合以上下落したら先に手仕舞い（一括トレンド損を避ける） */
+export const YIELD_TREND_PEAK_DRAWDOWN_FRAC = readEnvNumber(
+  "YIELD_TREND_PEAK_DRAWDOWN_FRAC",
+  0.1,
+  0.02,
+  0.25
+);
 export const YIELD_TREND_SYMBOLS = [TRADING_PAIRS.SOL, TRADING_PAIRS.ETH] as const;
 
 const DAY_MS = 86_400_000;
@@ -30,6 +51,8 @@ export type YieldTrendLeg = {
   openTpPrice: number | null;
   breakEvenArmed: boolean;
   lastClosedAtMs: number | null;
+  /** ロング保有中の最高確定日足終値（ピークドローダウン手仕舞い用） */
+  peakCloseSinceEntry: number | null;
 };
 
 export type YieldTrendState = {
@@ -126,6 +149,35 @@ export function wantsDailyEmaLong(
   return closes[end]! > ema;
 }
 
+/** 直近 confirmDays 本すべてが EMA200 上なら true（新規ロング用） */
+export function wantsDailyEmaLongConfirmed(
+  closes: readonly number[],
+  period = YIELD_TREND_EMA_PERIOD,
+  confirmDays = YIELD_TREND_CONFIRM_DAYS
+): boolean | null {
+  if (closes.length < period + confirmDays - 1) return null;
+  for (let d = 0; d < confirmDays; d++) {
+    const end = closes.length - 1 - d;
+    if (end < period - 1) return null;
+    const slice = closes.slice(0, end + 1);
+    const want = wantsDailyEmaLong(slice, period);
+    if (want !== true) return false;
+  }
+  return true;
+}
+
+function peakDrawdownTriggered(
+  leg: YieldTrendLeg,
+  lastDailyClose: number,
+  frac: number
+): boolean {
+  if (leg.positionType !== "LONG" || !(frac > 0) || !(lastDailyClose > 0)) return false;
+  let peak = leg.peakCloseSinceEntry ?? leg.entryPrice ?? lastDailyClose;
+  peak = Math.max(peak, lastDailyClose);
+  leg.peakCloseSinceEntry = peak;
+  return (peak - lastDailyClose) / peak >= frac;
+}
+
 function floorQty(raw: number): number {
   return Math.floor(raw * 1e6) / 1e6;
 }
@@ -155,12 +207,17 @@ export async function runYieldTrendTick(io: YieldTrendIo): Promise<string[]> {
 
   const sleeve = new Set<string>(YIELD_TREND_SYMBOLS);
   const signal = new Map<string, boolean | null>();
+  const entrySignal = new Map<string, boolean | null>();
+  const lastDailyClose = new Map<string, number>();
   const emaBySymbol = new Map<string, number | null>();
 
   for (const sym of YIELD_TREND_SYMBOLS) {
     const closes = await loadClosedDailies(io, sym);
     const want = wantsDailyEmaLong(closes);
+    const confirmed = wantsDailyEmaLongConfirmed(closes);
     signal.set(sym, want);
+    entrySignal.set(sym, confirmed);
+    if (closes.length > 0) lastDailyClose.set(sym, closes[closes.length - 1]!);
     emaBySymbol.set(sym, want === null ? null : emaAtEnd(closes, closes.length - 1, YIELD_TREND_EMA_PERIOD));
   }
 
@@ -172,8 +229,19 @@ export async function runYieldTrendTick(io: YieldTrendIo): Promise<string[]> {
     const dropShort = leg.positionType === "SHORT";
     const dropOutside = leg.positionType === "LONG" && !sleeve.has(sym);
     const dropRegime = leg.positionType === "LONG" && sleeve.has(sym) && want === false;
-    if (!dropShort && !dropOutside && !dropRegime) continue;
-    const reason = dropShort ? "COVER_STRATEGY_SWITCH" : dropOutside ? "SELL_STRATEGY_SWITCH" : "SELL_TREND_EXIT";
+    const closePx = lastDailyClose.get(sym) ?? px;
+    const dropPeak =
+      leg.positionType === "LONG" &&
+      sleeve.has(sym) &&
+      peakDrawdownTriggered(leg, closePx, YIELD_TREND_PEAK_DRAWDOWN_FRAC);
+    if (!dropShort && !dropOutside && !dropRegime && !dropPeak) continue;
+    const reason = dropShort
+      ? "COVER_STRATEGY_SWITCH"
+      : dropOutside
+        ? "SELL_STRATEGY_SWITCH"
+        : dropPeak
+          ? "SELL_PEAK_DRAWDOWN"
+          : "SELL_TREND_EXIT";
     const closed = await closeLeg(io, sym, px, reason, emaBySymbol.get(sym) ?? px, nextIso);
     if (closed) {
       lines.push(
@@ -184,7 +252,7 @@ export async function runYieldTrendTick(io: YieldTrendIo): Promise<string[]> {
 
   const equity = markEquity(io);
   for (const sym of YIELD_TREND_SYMBOLS) {
-    if (signal.get(sym) !== true) continue;
+    if (entrySignal.get(sym) !== true) continue;
     const leg = io.legs.get(sym);
     const px = io.marks[sym];
     if (!leg || leg.positionType !== null || !(px > 0)) continue;
@@ -226,7 +294,7 @@ export async function runYieldTrendTick(io: YieldTrendIo): Promise<string[]> {
     statusSymbols.push({
       symbol: sym,
       position: leg?.positionType ?? null,
-      perfectLong: signal.get(sym) === true,
+      perfectLong: entrySignal.get(sym) === true,
       perfectShort: false,
       blocks,
     });
@@ -339,6 +407,7 @@ async function openLong(
   leg.openSlPrice = null;
   leg.openTpPrice = null;
   leg.breakEvenArmed = false;
+  leg.peakCloseSinceEntry = price;
   return { qty, pct };
 }
 
@@ -391,6 +460,7 @@ async function closeLeg(
   leg.openSlPrice = null;
   leg.openTpPrice = null;
   leg.breakEvenArmed = false;
+  leg.peakCloseSinceEntry = null;
   leg.lastClosedAtMs = io.nowMs;
   return { qty, net };
 }
